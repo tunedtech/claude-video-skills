@@ -1,0 +1,383 @@
+<!doctype html>
+<html lang="en" data-resolution="portrait">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=1080, height=1920" />
+    <title>The 20-20-20 rule</title>
+    <script src="https://cdn.jsdelivr.net/npm/gsap@3.15.0/dist/gsap.min.js"></script>
+    <style>
+      /* ===== THEME (from the playbook's look section) ===== */
+      :root {
+        --bg: #07080b; --bg2: #121620; --ink: #f4f6f8; --muted: #8b929c; --line: rgba(255, 255, 255, 0.1); --card: rgba(255, 255, 255, 0.045);
+        --accent: #5cf2c4; --accent-soft: rgba(92, 242, 196, 0.16); --warm: #ff6b57;
+        --font-display: "Outfit"; --font-body: "Inter";
+      }
+      * { margin: 0; padding: 0; box-sizing: border-box; }
+      html, body { width: 1080px; height: 1920px; overflow: hidden; background: var(--bg); }
+      #root { position: relative; width: 1080px; height: 1920px; overflow: hidden; background: var(--bg); font-family: var(--font-body); color: var(--ink); }
+
+      /* ===== LAYOUT (1080x1920) =====
+         0-220 the app's top bar: nothing here. Main action: x 60-940, y 400-1260. Captions: y 1270-1480.
+         1500-1920 the app's caption and handle: nothing here. Right rail x 940+ from y 1000 to 1500: no text. */
+      .ground { position: absolute; inset: 0; background: radial-gradient(1100px 1100px at 50% 43%, var(--bg2) 0%, var(--bg) 70%); }
+      .dots { position: absolute; inset: 0; background-image: radial-gradient(rgba(255, 255, 255, 0.07) 1.6px, transparent 1.8px); background-size: 40px 40px;
+        -webkit-mask-image: radial-gradient(760px 820px at 50% 43%, #000 0%, transparent 75%); mask-image: radial-gradient(760px 820px at 50% 43%, #000 0%, transparent 75%); }
+      .cam { position: absolute; left: 0; top: 0; width: 1080px; height: 1920px; transform-origin: 540px 820px; }
+      .zoom { position: absolute; left: 0; top: 0; width: 1080px; height: 1920px; transform-origin: 540px 820px; }
+
+      /* ===== PER-VIDEO CSS ===== */
+      /* the glow behind the eye: mint when the eye is resting, warm when it's straining (they crossfade) */
+      .halo { position: absolute; left: -10px; top: 270px; width: 1100px; height: 1100px; border-radius: 50%; }
+      #haloM { background: radial-gradient(circle, rgba(92, 242, 196, 0.2) 0%, rgba(92, 242, 196, 0.06) 34%, rgba(92, 242, 196, 0) 62%); opacity: 0; }
+      #haloW { background: radial-gradient(circle, rgba(255, 107, 87, 0.2) 0%, rgba(255, 107, 87, 0.06) 34%, rgba(255, 107, 87, 0) 62%); }
+
+      /* the readout above the dial: a number and its unit */
+      .read { position: absolute; left: 0; right: 0; top: 236px; display: flex; flex-direction: column; align-items: center; opacity: 0; }
+      .mins { display: flex; align-items: baseline; gap: 18px; font-family: var(--font-display); font-weight: 800; color: var(--ink); }
+      .mins .n { font-size: 150px; line-height: 1; letter-spacing: -0.04em; }
+      .mins .u { font-size: 60px; letter-spacing: 0.04em; color: var(--accent); }
+      .sub { margin-top: 6px; font-size: 30px; font-weight: 500; color: var(--muted); letter-spacing: 0.01em; }
+
+      /* the rule as three chips: on screen at the start (the thumbnail) and again at the end */
+      .sum { position: absolute; left: 0; right: 0; top: 262px; display: flex; justify-content: center; gap: 22px; }
+      .chip { width: 284px; height: 132px; border-radius: 30px; background: var(--card); border: 2px solid var(--line);
+        display: flex; flex-direction: column; align-items: center; justify-content: center; }
+      .chip b { display: block; font-family: var(--font-display); font-weight: 800; font-size: 62px; line-height: 1; color: var(--ink); letter-spacing: -0.02em; }
+      .chip span { display: block; font-family: var(--font-display); font-weight: 700; font-size: 26px; letter-spacing: 0.14em; color: var(--accent); margin-top: 8px; }
+
+      /* the dial (a timer ring) around the eye; centre (540, 820) */
+      .dial { position: absolute; left: 140px; top: 420px; width: 800px; height: 800px; }
+      #ring { stroke: #ff6b57; }
+      .eye { position: absolute; left: 240px; top: 650px; width: 600px; height: 340px; overflow: visible; }
+
+      /* where the eye looks when it looks far away */
+      .target { position: absolute; left: 826px; top: 430px; width: 52px; height: 52px; opacity: 0; }
+      .target i { position: absolute; inset: 14px; border-radius: 50%; background: var(--accent); box-shadow: 0 0 24px 6px rgba(92, 242, 196, 0.55); }
+      .target u { position: absolute; inset: 0; border-radius: 50%; border: 3px solid var(--accent); }
+      .sight { position: absolute; left: 0; top: 0; width: 1080px; height: 1920px; overflow: visible; }
+
+      .label { position: absolute; left: 0; right: 0; top: 1130px; display: flex; justify-content: center; }
+      .label span { display: block; padding: 14px 36px; border-radius: 999px; background: var(--warm); color: var(--bg); font-family: var(--font-display); font-weight: 800;
+        font-size: 38px; letter-spacing: 0.1em; text-transform: uppercase; box-shadow: 0 0 0 10px var(--bg), 0 18px 44px rgba(0, 0, 0, 0.5); }
+
+      /* captions: word by word, [bracketed] words get a highlight */
+      #caps { position: absolute; left: 80px; top: 1275px; width: 860px; height: 200px; }
+      .cap { position: absolute; inset: 0; display: flex; flex-wrap: wrap; justify-content: center; align-content: center; column-gap: 20px; row-gap: 4px; opacity: 0;
+        font-family: var(--font-display); font-weight: 700; font-size: 72px; line-height: 1.12; letter-spacing: -0.015em; text-align: center; }
+      .cap .w { display: inline-block; color: var(--ink); opacity: 0.22; position: relative; }
+      .cap .hl { display: inline-flex; column-gap: 20px; position: relative; padding: 0 14px; }
+      .cap .hl .w { color: var(--accent); }
+      .cap .box { position: absolute; left: 0; right: 0; top: 4px; bottom: 0; background: var(--accent-soft); border-radius: 14px; transform-origin: left center; }
+
+      /* end card */
+      .endbg { position: absolute; inset: 0; background: radial-gradient(1100px 1100px at 50% 43%, var(--bg2) 0%, var(--bg) 70%); }
+      .prof { position: absolute; left: 0; right: 0; top: 560px; display: flex; flex-direction: column; align-items: center; }
+      .av { width: 240px; height: 240px; border-radius: 50%; background: var(--accent); color: var(--bg); display: flex; align-items: center; justify-content: center;
+        font-family: var(--font-display); font-weight: 800; font-size: 120px; box-shadow: 0 0 80px rgba(92, 242, 196, 0.3); }
+      .hdl { font-family: var(--font-display); font-weight: 800; font-size: 64px; margin-top: 34px; color: var(--ink); letter-spacing: -0.01em; }
+      .tag { font-size: 30px; color: var(--muted); margin-top: 10px; font-weight: 500; }
+      .fb { margin-top: 50px; width: 460px; height: 100px; border-radius: 20px; position: relative; }
+      .fb div { position: absolute; inset: 0; border-radius: 20px; display: flex; align-items: center; justify-content: center; font-family: var(--font-display); font-weight: 700; font-size: 38px; }
+      .fb .a { background: var(--accent); color: var(--bg); }
+      .fb .b { background: rgba(255, 255, 255, 0.12); color: var(--ink); opacity: 0; }
+      .cursor { position: absolute; left: 0; top: 0; width: 54px; height: 54px; }
+    </style>
+  </head>
+  <body>
+    <div id="root" data-composition-id="main" data-start="0" data-duration="20" data-width="1080" data-height="1920">
+      <audio id="vo" src="assets/vo.wav" data-start="0" data-duration="19" data-track-index="0" data-volume="1"></audio>
+      <!--SFX--><!--END_SFX-->
+
+      <div id="ground" class="clip" data-start="0" data-duration="20" data-track-index="1" data-track-kind="graphics" style="position:absolute;inset:0">
+        <div class="ground"></div>
+        <div class="dots"></div>
+      </div>
+
+      <!-- ===== THE MAIN PICTURE: one eye inside one timer for the whole video. Each "twenty" changes it in place; nothing cuts away. ===== -->
+      <div id="hero" class="clip" data-start="0" data-duration="20" data-track-index="2" data-track-kind="graphics" style="position:absolute;inset:0">
+        <div class="cam" id="cam">
+          <div class="zoom" id="zoom">
+            <div class="halo" id="haloW"></div>
+            <div class="halo" id="haloM"></div>
+
+            <div class="sum" id="sum">
+              <div class="chip" id="c1"><b>20</b><span>MIN</span></div>
+              <div class="chip" id="c2"><b>20</b><span>FEET</span></div>
+              <div class="chip" id="c3"><b>20</b><span>SEC</span></div>
+            </div>
+            <div class="read" id="read">
+              <div class="mins" id="mins"><span class="n" id="num">20</span><span class="u" id="unit">MIN</span></div>
+              <div class="sub" id="sub">on a screen</div>
+            </div>
+
+            <svg class="dial" viewBox="0 0 800 800">
+              <circle cx="400" cy="400" r="340" fill="none" stroke="rgba(255,255,255,0.08)" stroke-width="16" />
+              <g id="ticks"></g>
+              <circle id="ring" cx="400" cy="400" r="340" fill="none" stroke-width="16" stroke-linecap="round"
+                stroke-dasharray="2136.28" stroke-dashoffset="961.33" transform="rotate(-90 400 400)" />
+            </svg>
+
+            <svg class="sight" viewBox="0 0 1080 1920">
+              <line id="sl" x1="626" y1="776" x2="626" y2="776" stroke="#5cf2c4" stroke-width="5" stroke-linecap="round" stroke-dasharray="2 18" opacity="0" />
+            </svg>
+            <div class="target" id="target"><u id="pulse"></u><i></i></div>
+
+            <!-- the eye: white, an iris that looks around, a focusing ring that tightens, and two lids that narrow and blink -->
+            <svg class="eye" id="eye" viewBox="-270 -153 540 306">
+              <defs>
+                <clipPath id="almond"><path d="M -244 0 Q 0 -206 244 0 Q 0 206 -244 0 Z" /></clipPath>
+                <radialGradient id="sclera" cx="50%" cy="42%" r="62%">
+                  <stop offset="0" stop-color="#ffffff" /><stop offset="0.7" stop-color="#e8ecf1" /><stop offset="1" stop-color="#c9d0da" />
+                </radialGradient>
+                <radialGradient id="irisFill" cx="50%" cy="50%" r="50%">
+                  <stop offset="0" stop-color="#b8ffe9" /><stop offset="0.42" stop-color="#43d9b0" /><stop offset="0.82" stop-color="#138a6e" /><stop offset="1" stop-color="#0a4f41" />
+                </radialGradient>
+              </defs>
+              <g clip-path="url(#almond)">
+                <rect x="-270" y="-153" width="540" height="306" fill="url(#sclera)" />
+                <g id="iris">
+                  <circle r="90" fill="url(#irisFill)" />
+                  <g id="fibers"></g>
+                  <circle r="90" fill="none" stroke="rgba(0,0,0,0.38)" stroke-width="7" />
+                  <circle id="pupil" r="40" fill="#05060a" />
+                  <ellipse cx="-28" cy="-30" rx="15" ry="12" fill="#ffffff" opacity="0.9" />
+                </g>
+                <ellipse id="lidT" cx="0" cy="-253" rx="330" ry="150" fill="#0d1017" />
+                <ellipse id="lidB" cx="0" cy="253" rx="330" ry="150" fill="#0d1017" />
+              </g>
+              <path d="M -244 0 Q 0 -206 244 0 Q 0 206 -244 0 Z" fill="none" stroke="#f4f6f8" stroke-width="8" stroke-linejoin="round" />
+              <g id="focusg" opacity="0"><circle r="104" fill="none" stroke="#ff6b57" stroke-width="8" /><g id="clamps"></g></g>
+            </svg>
+
+            <div class="label"><span id="label">Screen time</span></div>
+          </div>
+        </div>
+      </div>
+
+      <!-- ===== END CARD (starts on the word "follow"; reel.py sets its times) ===== -->
+      <div id="end" class="clip" data-start="18" data-duration="2" data-track-index="3" data-track-kind="graphics" style="position:absolute;inset:0">
+        <div id="end-in" style="position:absolute;inset:0">
+          <div class="endbg"></div>
+          <div class="prof">
+            <div class="av" id="end-av">Y</div>
+            <div class="hdl" id="end-h">@your.handle</div>
+            <div class="tag" id="end-tag">Tagline</div>
+            <div class="fb" id="end-btn"><div class="a" id="end-a">Follow</div><div class="b" id="end-b">Following</div></div>
+          </div>
+          <svg class="cursor" id="end-cur" viewBox="0 0 24 24"><path d="M4 2 L4 20 L9 15 L12.5 22 L15.5 20.6 L12 14 L19 14 Z" fill="#f4f6f8" stroke="#07080b" stroke-width="1.6" stroke-linejoin="round" /></svg>
+        </div>
+      </div>
+
+      <div id="caps" class="clip" data-start="0" data-duration="20" data-track-index="4" data-track-kind="captions"></div>
+      <div id="fx" class="clip" data-start="0" data-duration="20" data-track-index="5" data-track-kind="graphics" style="position:absolute;inset:0;pointer-events:none"></div>
+    </div>
+
+    <script>
+      // Filled by `reel.py voice` / `reel.py captions`. Don't edit between the markers.
+      const CAPS = /*CAPS*/[]/*END_CAPS*/;
+      const TIMING = /*TIMING*/{"duration":20,"vo":19,"end":null,"chapters":[{"name":"Hook","t":0}],"meta":{}}/*END_TIMING*/;
+      const META = TIMING.meta || {};
+      const DUR = TIMING.duration;
+      const END_T = TIMING.end ?? DUR;
+
+      const tl = gsap.timeline({ paused: true });
+      const E = "power3.out";
+      const $ = (s) => document.querySelector(s);
+
+      // ---------- sync helpers: every move lands on its word ----------
+      const norm = (s) => String(s).toLowerCase().replace(/[^a-z0-9]/g, "");
+      const at = (word, n = 1) => { let k = 0; for (const p of CAPS) for (const w of p.w) if (norm(w.w) === norm(word) && ++k === n) return w.t; console.warn("at(): no", word, n); return 0; };
+      const CH = (name) => { const c = TIMING.chapters, i = c.findIndex((x) => norm(x.name) === norm(name)); const nx = c[i + 1]; return i < 0 ? { start: 0, end: END_T } : { start: c[i].t, end: nx ? nx.t : END_T }; };
+
+      // ---------- motion helpers. enter/pop hide the element until their time; stamp/squish/setText/count can repeat on one element. ----------
+      const enter = (sel, t, from = { y: 40, scale: 0.97 }) => tl.fromTo(sel, { opacity: 0, ...from }, { opacity: 1, y: 0, x: 0, scale: 1, duration: 0.45, ease: E }, t);
+      const leave = (sel, t) => tl.to(sel, { opacity: 0, y: -24, duration: 0.3, ease: "power2.in" }, t);
+      const pop = (sel, t, from = 0.8) => tl.fromTo(sel, { opacity: 0, scale: from }, { opacity: 1, scale: 1, duration: 0.4, ease: "back.out(2)" }, t);
+      const stamp = (sel, t) => tl.fromTo(sel, { scale: 1.35, rotation: -4 }, { scale: 1, rotation: 0, duration: 0.35, ease: "power4.out", immediateRender: false }, t);
+      const squish = (sel, t) => tl.fromTo(sel, { scaleX: 1.06, scaleY: 0.94 }, { scaleX: 1, scaleY: 1, duration: 0.5, ease: "elastic.out(1, 0.5)", immediateRender: false }, t);
+      const setText = (sel, text, t) => tl.set(sel, { textContent: text }, t);
+      const count = (sel, values, t0, t1, fmt = (v) => v) => values.forEach((v, i) => tl.set(sel, { textContent: fmt(v) }, t0 + ((t1 - t0) * i) / Math.max(1, values.length - 1)));
+      const drift = (sel, t0, t1, scale = 1.06) => { tl.fromTo(sel, { scale: 1 }, { scale, duration: t1 - t0, ease: "sine.inOut" }, t0); tl.fromTo(sel, { rotation: -0.4 }, { rotation: 0.4, duration: 2.4, ease: "sine.inOut", yoyo: true, repeat: Math.max(1, Math.floor((t1 - t0) / 2.4)) }, t0); };
+      let seed = 7; const rnd = () => ((seed = (seed * 16807) % 2147483647) / 2147483647);
+
+      // ---------- captions ----------
+      CAPS.forEach((p, i) => {
+        const c = document.createElement("div");
+        c.className = "cap"; c.id = "cap" + i;
+        let k = 0;
+        while (k < p.w.length) {
+          if (p.w[k].hl) {
+            const g = document.createElement("span"); g.className = "hl";
+            const box = document.createElement("span"); box.className = "box"; box.dataset.t = p.w[k].t; g.appendChild(box);
+            while (k < p.w.length && p.w[k].hl) { const s = document.createElement("span"); s.className = "w"; s.textContent = p.w[k].w; s.dataset.t = p.w[k].t; g.appendChild(s); k++; }
+            c.appendChild(g);
+          } else { const s = document.createElement("span"); s.className = "w"; s.textContent = p.w[k].w; s.dataset.t = p.w[k].t; c.appendChild(s); k++; }
+        }
+        $("#caps").appendChild(c);
+        tl.fromTo(c, { opacity: 0, y: 24 }, { opacity: 1, y: 0, duration: 0.2, ease: E }, Math.max(0.05, p.s));
+        tl.to(c, { opacity: 0, duration: 0.1 }, p.e - 0.1);
+        tl.set(c, { visibility: "hidden" }, p.e);
+        c.querySelectorAll(".w").forEach((w) => tl.to(w, { opacity: 1, duration: 0.12 }, Math.max(0.05, +w.dataset.t - 0.04)));
+        c.querySelectorAll(".box").forEach((b) => tl.fromTo(b, { opacity: 0, scaleX: 0.3 }, { opacity: 1, scaleX: 1, duration: 0.3, ease: "power3.out" }, +b.dataset.t));
+      });
+
+      // ---------- end card ----------
+      if ($("#end") && META.handle) {
+        const h = META.handle.replace(/^@/, "");
+        $("#end-h").textContent = "@" + h; $("#end-av").textContent = h[0].toUpperCase();
+        $("#end-tag").textContent = META.tagline || " ";
+        enter("#end-in", END_T, { y: 0, scale: 1.02 });
+        pop("#end-av", END_T + 0.05, 0.85);
+        enter("#end-h", END_T + 0.2, { y: 20 }); enter("#end-tag", END_T + 0.3, { y: 20 }); enter("#end-btn", END_T + 0.4, { y: 20 });
+        tl.fromTo("#end-cur", { x: 820, y: 1500 }, { x: 560, y: 1040, duration: 0.5, ease: "power2.inOut" }, END_T + 0.35);
+        tl.to("#end-cur", { scale: 0.82, duration: 0.08, yoyo: true, repeat: 1, transformOrigin: "10% 10%" }, END_T + 0.9);
+        tl.to("#end-btn", { scale: 0.96, duration: 0.08, yoyo: true, repeat: 1 }, END_T + 0.9);
+        tl.to("#end-a", { opacity: 0, duration: 0.15 }, END_T + 1.0); tl.to("#end-b", { opacity: 1, duration: 0.15 }, END_T + 1.0);
+      } else if ($("#end")) tl.set("#end-in", { opacity: 0 }, 0);
+
+      // ================= SCENES (per video) =================
+      const MINT = "#5cf2c4", WARM = "#ff6b57";
+      const C = 2 * Math.PI * 340;                                   // the ring's length; ring(f) fills that fraction of it
+      const ring = (f, t, d = 0.35, ease = "power2.inOut") => tl.to("#ring", { attr: { "stroke-dashoffset": C * (1 - f) }, duration: d, ease }, t);
+      // tone: mint when the eye rests, warm when it strains (ring, label and glow change together)
+      const tone = (col, t) => {
+        tl.to("#ring", { stroke: col, duration: 0.4 }, t);
+        tl.to("#label", { backgroundColor: col, duration: 0.3 }, t);
+        tl.to("#haloM", { opacity: col === MINT ? 1 : 0, duration: 0.6 }, t);
+        tl.to("#haloW", { opacity: col === MINT ? 0 : 1, duration: 0.6 }, t);
+      };
+      const state = (text, t) => { setText("#label", text, t); stamp("#label", t); };
+      const gaze = (x, y, t, d = 0.35) => tl.to(["#iris", "#focusg"], { x, y, duration: d, ease: "power3.inOut" }, t);
+      // lids: 1 is wide open, 0 is shut. blink closes and reopens to `open`.
+      const lids = (open, t, d = 0.25) => { tl.to("#lidT", { y: (1 - open) * 104, duration: d, ease: "power2.inOut" }, t); tl.to("#lidB", { y: -(1 - open) * 104, duration: d, ease: "power2.inOut" }, t); };
+      const blink = (t, open = 1) => { lids(0, t, 0.08); lids(open, t + 0.1, 0.14); };
+      const T = {
+        eyes: at("eyes"), brk: at("break"), every: at("every"), tw1: at("twenty"), minutes: at("minutes"),
+        look: at("look"), something: at("something"), tw2: at("twenty", 2), feet: at("feet"), away: at("away"),
+        fr: at("for"), tw3: at("twenty", 3), seconds: at("seconds"),
+        up: at("up"), muscle: at("muscle"), focuses: at("focuses"), tight: at("tight"), looking: at("looking"), relax: at("relax"),
+        thats: at("thats"), rule3: at("20-20-20"), rule: at("rule", 2), timer: at("timer"), today: at("today"),
+      };
+
+      // the dial's 60 ticks, every fifth one longer, like a clock
+      for (let i = 0; i < 60; i++) {
+        const a = (-90 + i * 6) * Math.PI / 180, big = i % 5 === 0, r1 = big ? 358 : 364, r2 = big ? 382 : 374;
+        const l = document.createElementNS("http://www.w3.org/2000/svg", "line");
+        l.setAttribute("x1", 400 + r1 * Math.cos(a)); l.setAttribute("y1", 400 + r1 * Math.sin(a));
+        l.setAttribute("x2", 400 + r2 * Math.cos(a)); l.setAttribute("y2", 400 + r2 * Math.sin(a));
+        l.setAttribute("stroke", big ? "rgba(255,255,255,0.4)" : "rgba(255,255,255,0.16)"); l.setAttribute("stroke-width", big ? "5" : "3"); l.setAttribute("stroke-linecap", "round");
+        $("#ticks").appendChild(l);
+      }
+      // the iris's fibres
+      for (let i = 0; i < 36; i++) {
+        const a = (i * 10 + rnd() * 4) * Math.PI / 180, r1 = 44, r2 = 76 + rnd() * 10;
+        const l = document.createElementNS("http://www.w3.org/2000/svg", "line");
+        l.setAttribute("x1", r1 * Math.cos(a)); l.setAttribute("y1", r1 * Math.sin(a)); l.setAttribute("x2", r2 * Math.cos(a)); l.setAttribute("y2", r2 * Math.sin(a));
+        l.setAttribute("stroke", "rgba(255,255,255,0.22)"); l.setAttribute("stroke-width", "3"); l.setAttribute("stroke-linecap", "round");
+        $("#fibers").appendChild(l);
+      }
+      // the focusing muscle: a warm ring with twelve short marks that press in when it tightens
+      for (let i = 0; i < 12; i++) {
+        const a = i * 30 * Math.PI / 180, l = document.createElementNS("http://www.w3.org/2000/svg", "line");
+        l.setAttribute("x1", 114 * Math.cos(a)); l.setAttribute("y1", 114 * Math.sin(a)); l.setAttribute("x2", 130 * Math.cos(a)); l.setAttribute("y2", 130 * Math.sin(a));
+        l.setAttribute("stroke", "#ff6b57"); l.setAttribute("stroke-width", "7"); l.setAttribute("stroke-linecap", "round");
+        $("#clamps").appendChild(l);
+      }
+      tl.set(["#iris", "#focusg", "#pupil"], { transformOrigin: "50% 50%" }, 0);
+
+      // Hook. Frame 0 is the finished rule above a tired eye inside a running timer: the ring is already filling, the eye already looking around.
+      drift("#cam", 0, END_T, 1.05);
+      tl.fromTo("#lidT", { y: 22 }, { y: 22, duration: 0.01 }, 0); tl.fromTo("#lidB", { y: -22 }, { y: -22, duration: 0.01 }, 0);
+      ring(0.92, 0, T.every - 0.1, "none");
+      tl.fromTo("#haloW", { scale: 0.96 }, { scale: 1.04, duration: 1.4, ease: "sine.inOut", yoyo: true, repeat: 1 }, 0);
+      gaze(-26, 6, 0.5, 0.18); gaze(18, 4, 1.25, 0.18); gaze(0, 0, 1.9, 0.2);
+      blink(T.eyes, 0.79);
+      lids(1, T.brk, 0.3);
+      tone(MINT, T.brk);
+      state("Break", T.brk);
+      squish("#eye", T.brk);
+
+      // Minutes: the rule's chips make room for a readout that counts the minutes on a screen while the timer goes round.
+      leave("#sum", T.every - 0.15);
+      enter("#read", T.every, { y: 30 });
+      count("#num", [0, 2, 4, 6, 8, 10, 12, 14, 16, 18, 20], T.every, T.tw1 + 0.06);
+      tone(WARM, T.every);
+      state("Screen time", T.every);
+      lids(0.78, T.every, 0.3);
+      ring(0, T.every - 0.1, 0.12);
+      ring(1, T.every + 0.05, T.minutes - T.every, "power1.inOut");
+      stamp("#mins", T.minutes);
+
+      // Feet: the eye looks up and out, a point appears far away, the line of sight reaches it and the frame pulls back.
+      gaze(74, -40, T.look, 0.4);
+      lids(1, T.look, 0.3);
+      tone(MINT, T.look);
+      state("Look away", T.look);
+      pop("#target", T.something, 0.3);
+      tl.fromTo("#pulse", { scale: 1, opacity: 0.9 }, { scale: 2.4, opacity: 0, duration: 0.9, ease: "power2.out", repeat: 6 }, T.something);
+      setText("#unit", "FEET", T.something); setText("#sub", "about 6 metres", T.something);
+      count("#num", [0, 4, 8, 12, 16, 20], T.something, T.tw2 + 0.06);
+      stamp("#mins", T.feet);
+      tl.set("#sl", { opacity: 1 }, T.away - 0.05);
+      tl.fromTo("#sl", { attr: { x2: 626, y2: 776 } }, { attr: { x2: 852, y2: 456 }, duration: 0.35, ease: "power3.out", immediateRender: false }, T.away - 0.05);
+      tl.to("#zoom", { scale: 0.94, duration: 0.8, ease: "power2.inOut" }, T.away - 0.1);
+
+      // Seconds: the timer starts again from nothing and sweeps once, like a second hand.
+      setText("#unit", "SEC", T.fr); setText("#sub", "then back to the screen", T.fr); setText("#num", "20", T.fr);
+      stamp("#mins", T.seconds);
+      state("Hold it", T.tw3);
+      ring(0, T.fr, 0.18);
+      ring(1, T.tw3, T.up - T.tw3, "none");
+
+      // Why: close up again. A warm ring round the iris is the focusing muscle: it tightens, then lets go when the eye looks far.
+      leave("#read", T.up);
+      tl.to(["#target", "#sl"], { opacity: 0, duration: 0.25 }, T.up);
+      gaze(0, 0, T.up, 0.35);
+      tl.to("#zoom", { scale: 1.08, duration: 0.9, ease: "power2.inOut" }, T.up);
+      tone(WARM, T.up);
+      state("Up close", T.up);
+      state("Focusing", T.muscle);
+      tl.fromTo("#focusg", { opacity: 0, scale: 1.25 }, { opacity: 1, scale: 1, duration: 0.4, ease: E, immediateRender: false }, T.muscle);
+      tl.to("#focusg", { scale: 0.9, duration: 0.45, ease: "power2.inOut" }, T.focuses);
+      tl.to("#pupil", { scale: 0.72, duration: 0.45, ease: "power2.inOut" }, T.focuses);
+      lids(0.76, T.focuses, 0.4);
+      state("Tight", T.tight);
+      tl.to("#focusg", { scale: 0.82, duration: 0.2, ease: "power3.out" }, T.tight);
+      tl.fromTo("#eye", { x: -4 }, { x: 4, duration: 0.05, yoyo: true, repeat: 7, ease: "none", immediateRender: false }, T.tight);
+      tl.set("#eye", { x: 0 }, T.tight + 0.42);
+      gaze(74, -40, T.looking, 0.45);
+      state("Look far", T.looking);
+      tl.to("#zoom", { scale: 0.96, duration: 0.9, ease: "power2.inOut" }, T.looking);
+      tl.to("#target", { opacity: 1, duration: 0.3 }, T.looking + 0.2);
+      tl.to("#focusg", { scale: 1.35, opacity: 0, duration: 0.5, ease: "power2.out" }, T.relax);
+      tl.to("#pupil", { scale: 1.12, duration: 0.5, ease: "power2.out" }, T.relax);
+      lids(1, T.relax, 0.3);
+      tone(MINT, T.relax);
+      state("Relaxed", T.relax);
+
+      // The rule: back to the chips, one for each "twenty", then the whole rule lands on "rule".
+      gaze(0, 0, T.thats, 0.35);
+      tl.to("#target", { opacity: 0, duration: 0.25 }, T.thats);
+      tl.to("#zoom", { scale: 1, duration: 0.7, ease: "power2.inOut" }, T.thats);
+      tl.set(["#c1", "#c2", "#c3"], { opacity: 0 }, T.rule3 - 0.06);
+      tl.set("#sum", { opacity: 1, y: 0 }, T.rule3 - 0.05);
+      const gap = (T.rule - T.rule3) / 3;
+      // immediateRender: false keeps the chips on screen at frame 0 (a fromTo would otherwise hide them from the start)
+      ["#c1", "#c2", "#c3"].forEach((c, i) => tl.fromTo(c, { opacity: 0, y: 30, scale: 0.9 }, { opacity: 1, y: 0, scale: 1, duration: 0.45, ease: E, immediateRender: false }, T.rule3 + i * gap));
+      state("20-20-20", T.rule3);
+      ["#c1", "#c2", "#c3"].forEach((c) => stamp(c, T.rule));
+      squish("#eye", T.rule);
+      blink(T.rule + 0.35);
+
+      // Set a timer: the ring empties and starts going round again.
+      state("Set a timer", T.timer);
+      ring(0, T.timer, 0.2);
+      ring(0.18, T.timer + 0.25, END_T - T.timer - 0.25, "none");
+      state("20:00", T.today);
+
+      // ================= END SCENES =================
+      window.__timelines["main"] = tl;
+      tl.seek(0);
+    </script>
+  </body>
+</html>

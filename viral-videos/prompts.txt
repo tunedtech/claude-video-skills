@@ -1,0 +1,93 @@
+VIRAL VIDEOS
+Open this whole folder in Claude Code (Claude app, Code tab), pick Opus 5.6, and paste one prompt at a time.
+Do each video in its own copy of this folder, so they don't replace each other.
+
+
+IF YOU SELL A PRODUCT: TAKE IT APART
+
+Make a 12-second motion graphics video that looks like a premium watch commercial: a mechanical watch comes apart in mid-air so I can see every gear and part floating in order, the camera moves around it, then everything snaps back together and the watch starts ticking.
+
+Read SKILL.md in this folder first. It has the rules for building it.
+
+Make it look like yours: put photos of it in this folder, name them photo-1.jpg, photo-2.jpg and so on, and add this line to the prompt:
+The photos in this folder are my product. Match them, and tell me which parts you had to guess.
+Then check every part before you post it. If Claude doesn't know what's inside, it makes something up.
+
+Swap the watch for what you sell, and say how it ends. Mine were:
+a pair of headphones   ->  the headphones slowly turn
+a sneaker              ->  the sneaker slowly turns
+an espresso machine    ->  it starts pouring a shot
+
+
+IF YOUR PRODUCT DOESN'T COME APART: START TOO CLOSE
+
+Make a 12-second motion graphics video that looks like a premium [product] launch film: one continuous zoom out with no cuts, starting deep inside something I can't recognize, then pulling back until I realize it's [the tiny part you start in], and ending on [the whole product, and where it is].
+
+Read SKILL.md in this folder first. It has the rules for building it.
+
+You change two things, where you start and what it turns out to be. Mine were:
+the spring inside a key switch  ->  a whole mechanical keyboard on a desk while one key gets pressed
+the inside of a coffee bean     ->  the whole bag of coffee on a kitchen counter
+the chip inside a phone         ->  the whole phone lying on a desk
+
+
+IF YOU SELL A SERVICE: SHOW THE PART THEY NEVER SEE
+
+Make a 12-second vertical motion graphics video that shows something a camera can't film: the inside of a door lock while a key opens it. Open on the key already sliding into a brass lock, close up. Turn the front of the lock to glass so I can see the pins inside. The key pushes each pin to a different height, one after another, and I can see the moment they all line up. Then the key turns and the bolt slides open. Make it look like a premium product film, and keep the lock filling the tall frame.
+
+Read SKILL.md in this folder first. It has the rules for building it. Save this one as vertical.html, 1080x1920.
+
+Swap the lock for the part of your job nobody sees. Two more I made:
+
+A dentist: Make a 12-second motion graphics video that shows something a camera can't film: what a cavity does inside a tooth. Open close up on the top of a clean white tooth with one tiny dark spot on it. Turn the front of the tooth to glass so I can see the layers inside: the hard enamel, the softer dentin under it, and the nerve in the middle. The spot is small on top, but once it gets through the enamel it spreads out wide underneath, heading for the nerve. Just before it gets there, the decay is cleaned out and a filling drops in and seals it. Make it look like a premium product film, nothing gross, and keep the tooth filling the frame.
+
+A mechanic: Make a 12-second motion graphics video that shows something a camera can't film: what happens behind a car's wheel when you hit the brakes. Open close up on a spinning alloy wheel. Turn the wheel and tire to glass so I can see the brake disc and the caliper behind it. The brake fluid gets pushed down the line into the caliper, the piston pushes the pads against both sides of the spinning disc, the disc starts to glow a little from the heat, and the wheel slows down until it stops. Then the pads let go. Make it look like a premium product film, and keep the wheel filling the frame.
+
+Add this line to either one: Read SKILL.md in this folder first. It has the rules for building it.
+
+
+IF YOU'VE GOT AN APP: START INSIDE IT, END ON YOUR APP
+(Take a screenshot of your app on your phone, put it in this folder and name it app.png.)
+
+Read SKILL.md in this folder first. Then copy examples/phone/index.html into this folder and start from it. At the end the phone's screen turns on. Put my app on it: the screenshot is app.png in this folder. Fit it to the screen edge to edge with the same rounded corners, make it bright and easy to read, and end with the camera closer to the phone so the app fills more of the frame. Change only what I asked for and keep everything else the same.
+
+
+WHEN SOMETHING LOOKS WRONG
+(This is what I sent about my phone. Find the frame that's wrong and say what's wrong with yours.)
+
+index.html in this folder is my 12-second video. One thing is wrong near the end: we're looking at the back of the phone, you can see the cameras, and then the screen turns on over that same side. The screen is on the other side. Instead, close the back cover over the parts, then have the phone lift off the desk, flip over in the air and land screen up, and then the screen turns on. Change only what I asked for and keep everything else the same.
+
+
+GET THEM TO ASK
+(The last line of your video, or the first line of your caption. Pick one word and say what they get for it.)
+
+Comment [WORD], and I'll send you [the thing they'd want right before they buy].
+
+Mine was: Comment the word FILM, and I'll send you the install line and the prompt.
+Coffee: Comment BEAN for 10% off your first bag.
+Locksmith: Comment LOCKED for what to do when you're locked out.
+Nothing to sell yet? Send them a free tool you found, and say whose it is.
+
+Stuck? Ask Claude: I sell [what you sell] to [who buys it]. Give me five things they'd want right before they buy that I could send for free, and one short word to comment for each.
+
+
+MAKE IT TALL
+
+Make a vertical version for Shorts, Reels and TikTok: 1080x1920. Save it as vertical.html and leave index.html alone. Don't crop it. Reframe the camera so the subject fills the tall frame the whole way through, and end with the phone standing upright in the frame. Change only what I asked for and keep everything else the same.
+
+
+ADD SOUND
+(Written for the phone. Change the sounds to fit your video.)
+
+My video has no sound. Read the timing in index.html, then write sound.mjs: a plain Node script with no packages that makes sound.wav, 12 seconds, 48 kHz stereo. Start with a low electrical hum from inside the chip. Let the space open up as the camera pulls back, with small soft clicks as new parts come into view. Add a soft tap when the phone lands. When the screen turns on, one warm chime, then a quiet room. No whooshes, and nothing louder than the chime.
+
+
+EXPORT
+
+Check what I need to export this. Explain anything that's missing and ask me before you install it. Then export index.html, and vertical.html too if it's there, and tell me where the MP4s are.
+
+
+OPTIONAL: POST IT AND ANSWER THE COMMENTS
+(Needs a scheduler connected to Claude. I use Motion Reel, motionreel.app. The messages work on Instagram and Facebook Pages.)
+
+Post output/vertical.mp4 tomorrow at 5 pm my time. Write a caption for each app. On Instagram, when somebody comments [WORD], send them a DM with [your link]. Show me all of it first and don't post, schedule or send anything until I say yes.

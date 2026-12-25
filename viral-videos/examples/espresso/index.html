@@ -1,0 +1,670 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Espresso</title>
+<style>
+  html, body { margin: 0; height: 100%; background: #0c0907; overflow: hidden; }
+  canvas { display: block; width: 100vw; height: 100vh; object-fit: contain; }
+</style>
+</head>
+<body>
+<canvas id="film" width="1920" height="1080"></canvas>
+<script type="module">
+import * as THREE from '../../three.module.js';
+
+/* One take, 12 s. Units are millimetres. x right, y up, z toward the barista.
+   The machine is 280 wide, 370 deep, 392 tall and stands on y = 0.
+   Every part is modelled where it lives in the finished machine, so an offset
+   of zero always puts it back exactly. Every frame depends only on the time.
+
+   0.35 - 5.8   comes apart, in the order it would really come off
+   5.8  - 7.75  everything floats, the camera travels round
+   7.75 - 9.6   snaps back together, last off is first on
+   9.85 - 12    pours                                                        */
+
+const W = 1920, H = 1080, SECONDS = 12, FOV = 26, POUR = 9.85, LIFT = 190;
+const TAU = Math.PI * 2, DEG = Math.PI / 180;
+const clamp = (x, a = 0, b = 1) => Math.min(b, Math.max(a, x));
+const lerp = (a, b, k) => a + (b - a) * k;
+const sstep = (a, b, x) => { const k = clamp((x - a) / (b - a)); return k * k * (3 - 2 * k); };
+const smoother = (a, b, x) => { const k = clamp((x - a) / (b - a)); return k * k * k * (k * (k * 6 - 15) + 10); };
+const fract = x => x - Math.floor(x);
+
+/* ───────────── renderer ───────────── */
+const canvas = document.getElementById('film');
+const renderer = new THREE.WebGLRenderer({ canvas, antialias: false, preserveDrawingBuffer: true, powerPreference: 'high-performance' });
+renderer.setPixelRatio(1);
+renderer.setSize(W, H, false);
+renderer.toneMapping = THREE.NoToneMapping;          // done in the last pass
+renderer.setClearColor(0x000000, 0);
+renderer.shadowMap.enabled = true;
+renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+renderer.autoClear = false;
+const scene = new THREE.Scene();
+const camera = new THREE.PerspectiveCamera(FOV, W / H, 20, 20000);
+
+/* ───────────── textures, all computed ───────────── */
+function hash(x, y, s) {
+  let h = Math.imul(x, 374761393) ^ Math.imul(y, 668265263) ^ Math.imul(s, 1274126177);
+  h = Math.imul(h ^ (h >>> 13), 1103515245);
+  h = Math.imul(h ^ (h >>> 15), 2246822519);
+  return ((h ^ (h >>> 16)) >>> 0) / 4294967296;
+}
+function noise(u, v, nx, ny, s) {                    // u, v in 0..1; tiles
+  const x = u * nx, y = v * ny, xi = Math.floor(x), yi = Math.floor(y);
+  let fx = x - xi, fy = y - yi;
+  fx = fx * fx * (3 - 2 * fx); fy = fy * fy * (3 - 2 * fy);
+  const x0 = xi % nx, x1 = (xi + 1) % nx, y0 = yi % ny, y1 = (yi + 1) % ny;
+  return lerp(lerp(hash(x0, y0, s), hash(x1, y0, s), fx), lerp(hash(x0, y1, s), hash(x1, y1, s), fx), fy);
+}
+function texture(w, h, fn, srgb) {
+  const data = new Uint8Array(w * h * 4), p = [0, 0, 0];
+  for (let y = 0, o = 0; y < h; y++) for (let x = 0; x < w; x++, o += 4) {
+    fn((x + 0.5) / w, (y + 0.5) / h, p);
+    data[o] = clamp(p[0], 0, 255); data[o + 1] = clamp(p[1], 0, 255); data[o + 2] = clamp(p[2], 0, 255); data[o + 3] = 255;
+  }
+  const t = new THREE.DataTexture(data, w, h, THREE.RGBAFormat, THREE.UnsignedByteType);
+  t.wrapS = t.wrapT = THREE.RepeatWrapping;
+  t.magFilter = THREE.LinearFilter; t.minFilter = THREE.LinearMipmapLinearFilter;
+  t.generateMipmaps = true; t.anisotropy = 8;
+  if (srgb) t.colorSpace = THREE.SRGBColorSpace;
+  t.needsUpdate = true;
+  return t;
+}
+const brushTex = texture(256, 512, (u, v, p) => {    // fine lines that run along u
+  const n = 0.5 * noise(u, v, 4, 256, 1) + 0.3 * noise(u, v, 3, 110, 2) + 0.2 * noise(u, v, 7, 37, 3);
+  p[0] = p[1] = p[2] = 135 + 120 * n;
+});
+const woodTex = texture(512, 512, (u, v, p) => {     // walnut, grain along v
+  const warp = noise(u, v, 4, 3, 5) + 0.3 * noise(u, v, 11, 7, 6);
+  const rings = 0.5 + 0.5 * Math.sin((u * 7 + warp * 1.6) * TAU);
+  const k = 0.45 * rings + 0.35 * noise(u, v, 190, 11, 7) + 0.2 * noise(u, v, 40, 4, 8);
+  const pore = noise(u, v, 256, 26, 9) > 0.82 ? 0.72 : 1;
+  p[0] = lerp(66, 158, k) * pore; p[1] = lerp(36, 96, k) * pore; p[2] = lerp(21, 58, k) * pore;
+}, true);
+const groundsTex = texture(256, 256, (u, v, p) => {
+  const n = 0.6 * noise(u, v, 90, 90, 11) + 0.4 * noise(u, v, 37, 37, 12);
+  p[0] = 38 + 74 * n; p[1] = 20 + 46 * n; p[2] = 11 + 29 * n;
+}, true);
+function painted(w, h, fn) {
+  const c = document.createElement('canvas'); c.width = w; c.height = h;
+  fn(c.getContext('2d'), w, h);
+  const t = new THREE.CanvasTexture(c); t.colorSpace = THREE.SRGBColorSpace; t.anisotropy = 8;
+  return t;
+}
+const radial = (size, stops) => painted(size, size, (g, w) => {
+  const r = g.createRadialGradient(w / 2, w / 2, 0, w / 2, w / 2, w / 2);
+  stops.forEach(([k, c]) => r.addColorStop(k, c));
+  g.fillStyle = r; g.fillRect(0, 0, w, w);
+});
+
+/* ───────────── studio ───────────── */
+{
+  const s = new THREE.Scene();
+  s.background = new THREE.Color(0.10, 0.088, 0.078);
+  const softbox = (x, y, z, w, h, r, g, b, k) => {
+    const m = new THREE.Mesh(new THREE.PlaneGeometry(w, h), new THREE.MeshBasicMaterial({ color: new THREE.Color(r * k, g * k, b * k), side: THREE.DoubleSide }));
+    m.position.set(x, y, z); m.lookAt(0, 0, 0); s.add(m);
+  };
+  softbox(0.01, 9, 1, 9, 7, 1, 0.97, 0.92, 3.2);     // overhead
+  softbox(-8, 2.5, 5, 2.2, 8, 1, 0.95, 0.88, 6);     // tall strip, front left
+  softbox(8, 3, 3.5, 3.2, 7, 1, 0.94, 0.86, 5);      // front right
+  softbox(9, 1.5, -5, 1.4, 7, 0.80, 0.90, 1, 5);     // cool strip, back right
+  softbox(-5, 2, -9, 5, 5, 1, 0.62, 0.34, 3);        // amber, behind
+  softbox(1.5, 0.6, 10, 7, 2, 1, 0.92, 0.84, 1.0);   // low front fill
+  scene.environment = new THREE.PMREMGenerator(renderer).fromScene(s, 0.015, 0.1, 100).texture;
+}
+const key = new THREE.DirectionalLight(new THREE.Color(1, 0.93, 0.83), 2.4);
+key.castShadow = true;
+key.shadow.mapSize.set(3072, 3072);
+key.shadow.camera.near = 200; key.shadow.camera.far = 3800;
+key.shadow.bias = -0.0003; key.shadow.normalBias = 0.8;
+const rim = new THREE.DirectionalLight(new THREE.Color(1, 0.66, 0.40), 1.3);
+rim.position.set(-700, 520, -900);
+scene.add(key, key.target, rim);
+{
+  const g = new THREE.SphereGeometry(9000, 48, 64), p = g.attributes.position, c = new Float32Array(p.count * 3);
+  for (let i = 0; i < p.count; i++) {
+    const y = p.getY(i) / 9000, k = Math.exp(-(((y - 0.02) / 0.34) ** 2));
+    c[i * 3] = 0.020 + 0.150 * k; c[i * 3 + 1] = 0.016 + 0.098 * k; c[i * 3 + 2] = 0.014 + 0.066 * k;
+  }
+  g.setAttribute('color', new THREE.BufferAttribute(c, 3));
+  scene.add(new THREE.Mesh(g, new THREE.MeshBasicMaterial({ vertexColors: true, side: THREE.BackSide })));
+  const floor = new THREE.Mesh(new THREE.CircleGeometry(2800, 96).rotateX(-Math.PI / 2), new THREE.MeshStandardMaterial({
+    color: '#40342c', roughness: 0.36, transparent: true, depthWrite: false,
+    alphaMap: radial(512, [[0, '#fff'], [0.3, '#fff'], [0.65, '#666'], [1, '#000']]) }));
+  floor.receiveShadow = true; floor.renderOrder = -2;
+  scene.add(floor);
+}
+const contact = new THREE.Mesh(new THREE.PlaneGeometry(520, 640).rotateX(-Math.PI / 2).translate(0, 0.6, 5), new THREE.MeshBasicMaterial({
+  map: radial(256, [[0, 'rgba(0,0,0,.95)'], [0.5, 'rgba(0,0,0,.75)'], [1, 'rgba(0,0,0,0)']]), transparent: true, depthWrite: false }));
+contact.renderOrder = -1;
+scene.add(contact);
+
+/* ───────────── geometry ───────────── */
+// [r, y, fillet] corners, bottom to top round the outside -> rows of [r, y, normal r, normal y]
+function P(pts) {
+  const nrm = (a, b) => { const r = b[0] - a[0], y = b[1] - a[1], l = Math.hypot(r, y) || 1; return [y / l, -r / l]; };
+  const out = [], n = pts.length;
+  pts.forEach((p, i) => {
+    if (i === 0) { out.push([p[0], p[1], ...nrm(p, pts[1])]); return; }
+    if (i === n - 1) { out.push([p[0], p[1], ...nrm(pts[n - 2], p)]); return; }
+    const a = pts[i - 1], b = pts[i + 1], n0 = nrm(a, p), n1 = nrm(p, b);
+    if (!p[2]) { out.push([p[0], p[1], ...n0], [p[0], p[1], ...n1]); return; }
+    const la = Math.hypot(a[0] - p[0], a[1] - p[1]), lb = Math.hypot(b[0] - p[0], b[1] - p[1]);
+    const ka = Math.min(p[2] / la, 0.48), kb = Math.min(p[2] / lb, 0.48);
+    const A = [lerp(p[0], a[0], ka), lerp(p[1], a[1], ka)], B = [lerp(p[0], b[0], kb), lerp(p[1], b[1], kb)];
+    for (let s = 0; s <= 6; s++) {
+      const t = s / 6, u = 1 - t, nr = lerp(n0[0], n1[0], t), ny = lerp(n0[1], n1[1], t), l = Math.hypot(nr, ny) || 1;
+      out.push([u * u * A[0] + 2 * u * t * p[0] + t * t * B[0], u * u * A[1] + 2 * u * t * p[1] + t * t * B[1], nr / l, ny / l]);
+    }
+  });
+  return out;
+}
+const circle = n => Array.from({ length: n + 1 }, (_, i) => {
+  const a = (i % n) / n * TAU; return { cx: 0, cz: 0, nx: Math.cos(a), nz: Math.sin(a), u: i / n };
+});
+function rect(ax, az, S = 7) {                       // corner centres at (±ax, ±az); the profile's r is the corner radius
+  const sx = [1, -1, -1, 1], sz = [1, 1, -1, -1], out = [];
+  for (let c = 0; c < 4; c++) for (let i = 0; i <= S; i++) {
+    const a = (c + i / S) * Math.PI / 2;
+    out.push({ cx: sx[c] * ax, cz: sz[c] * az, nx: Math.cos(a), nz: Math.sin(a), u: 0 });
+  }
+  out.push({ ...out[0] });
+  for (let i = 1; i < out.length; i++) {
+    const a = out[i - 1], b = out[i];
+    b.u = a.u + Math.hypot(b.cx + b.nx * 5 - a.cx - a.nx * 5, b.cz + b.nz * 5 - a.cz - a.nz * 5) / 100;
+  }
+  return out;
+}
+function solid(ring, rows, cap0 = false, cap1 = false) {
+  const M = ring.length, pos = [], nor = [], uv = [], idx = [];
+  for (const [r, y, nr, ny] of rows) for (const q of ring) {
+    pos.push(q.cx + q.nx * r, y, q.cz + q.nz * r); nor.push(q.nx * nr, ny, q.nz * nr); uv.push(q.u, y / 100);
+  }
+  for (let k = 0; k < rows.length - 1; k++) for (let i = 0; i < M - 1; i++) {
+    const a = k * M + i, b = a + M;
+    idx.push(a, b, a + 1, a + 1, b, b + 1);
+  }
+  const cap = (row, up) => {
+    const o = pos.length / 3, [r, y] = row;
+    pos.push(0, y, 0); nor.push(0, up, 0); uv.push(0, 0);
+    for (const q of ring) { const x = q.cx + q.nx * r, z = q.cz + q.nz * r; pos.push(x, y, z); nor.push(0, up, 0); uv.push(x / 100, z / 100); }
+    for (let i = 1; i < M; i++) up < 0 ? idx.push(o, o + i, o + i + 1) : idx.push(o, o + i + 1, o + i);
+  };
+  if (cap0) cap(rows[0], -1);
+  if (cap1) cap(rows[rows.length - 1], 1);
+  const g = new THREE.BufferGeometry();
+  g.setAttribute('position', new THREE.Float32BufferAttribute(pos, 3));
+  g.setAttribute('normal', new THREE.Float32BufferAttribute(nor, 3));
+  g.setAttribute('uv', new THREE.Float32BufferAttribute(uv, 2));
+  g.setIndex(idx);
+  return g;
+}
+const lathe = (pts, n = 96) => solid(circle(n), P(pts));
+const latheZ = (pts, n = 96) => lathe(pts, n).rotateX(Math.PI / 2);        // y of the profile becomes +z
+const rod = (r, y0, y1, e = 0.6, n = 48) => lathe([[0, y0], [r, y0, e], [r, y1, e], [0, y1]], n);
+const box = (hx, hz, y0, y1, r = 1, e = 0.5) => solid(rect(hx - r, hz - r), P([[0, y0], [r, y0, Math.min(e, r * 0.9)], [r, y1, Math.min(e, r * 0.9)], [0, y1]]), true, true);
+const wire = (cr, y, r) => Array.from({ length: 17 }, (_, i) => { const a = i / 16 * TAU; return [cr + r * Math.cos(a), y + r * Math.sin(a), Math.cos(a), Math.sin(a)]; });
+const tube = (pts, r, seg = 120) => new THREE.TubeGeometry(new THREE.CatmullRomCurve3(pts.map(p => new THREE.Vector3(...p))), seg, r, 18, false);
+function extrude(shape, depth) {
+  const g = new THREE.ExtrudeGeometry(shape, { depth, bevelEnabled: true, bevelSize: 0.8, bevelThickness: 0.8, bevelSegments: 3, curveSegments: 28 });
+  const uv = g.attributes.uv; for (let i = 0; i < uv.count; i++) uv.setXY(i, uv.getX(i) / 100, uv.getY(i) / 100);
+  return g;
+}
+
+/* ───────────── materials ───────────── */
+const std = o => new THREE.MeshStandardMaterial(o);
+const chrome = std({ color: '#e2dfda', metalness: 1, roughness: 0.13, side: THREE.DoubleSide });
+const brushed = std({ color: '#cfcac3', metalness: 1, roughness: 0.42, roughnessMap: brushTex, side: THREE.DoubleSide });
+const darkSteel = std({ color: '#6b6763', metalness: 0.9, roughness: 0.42 });
+const enamel = new THREE.MeshPhysicalMaterial({ color: '#e9dfcc', roughness: 0.42, clearcoat: 0.9, clearcoatRoughness: 0.12, side: THREE.DoubleSide });
+const walnut = new THREE.MeshPhysicalMaterial({ map: woodTex, roughness: 0.5, clearcoat: 0.55, clearcoatRoughness: 0.22 });
+const copper = std({ color: '#e08a5e', metalness: 1, roughness: 0.24, roughnessMap: brushTex, side: THREE.DoubleSide });
+const brass = std({ color: '#e0ad52', metalness: 1, roughness: 0.25 });
+const black = std({ color: '#24221f', roughness: 0.45 });
+const hole = new THREE.MeshBasicMaterial({ color: 0x060504 });
+const silicone = std({ color: '#c4492b', roughness: 0.5 });
+const grounds = std({ map: groundsTex, roughness: 0.95, bumpMap: groundsTex, bumpScale: 1.2 });
+function clear(color, opacity) {                     // see-through face on, bright at the edges and highlights
+  const m = std({ color, opacity, roughness: 0.06, transparent: true, depthWrite: false, side: THREE.DoubleSide });
+  m.onBeforeCompile = s => {
+    s.fragmentShader = s.fragmentShader.replace('#include <opaque_fragment>', `
+      {
+        float facing = saturate( abs( dot( normal, normalize( vViewPosition ) ) ) );
+        float shine = max( totalSpecular.r, max( totalSpecular.g, totalSpecular.b ) );
+        diffuseColor.a = clamp( diffuseColor.a + pow( 1.0 - facing, 3.0 ) * 0.5 + shine * 0.5, 0.0, 0.94 );
+      }
+      #include <opaque_fragment>`);
+  };
+  m.customProgramCacheKey = () => 'clear';
+  return m;
+}
+
+/* ───────────── the machine ───────────── */
+const machine = new THREE.Group(), parts = {};
+scene.add(machine);
+let made = 0;
+function part(name, x, y, z) {                       // x, y, z: the point it turns about
+  const g = new THREE.Group();
+  g.userData = { c: new THREE.Vector3(x, y, z), phase: made++ * 1.7 };
+  machine.add(g); parts[name] = g; return g;
+}
+function add(parent, geo, mat, x = 0, y = 0, z = 0, shadow = true) {
+  const m = new THREE.Mesh(geo, mat); m.position.set(x, y, z);
+  m.castShadow = m.receiveShadow = shadow; parent.add(m); return m;
+}
+function many(parent, geo, mat, spots, shadow = true) {
+  const m = new THREE.InstancedMesh(geo, mat, spots.length), M = new THREE.Matrix4();
+  spots.forEach((p, i) => m.setMatrixAt(i, M.makeTranslation(...p)));
+  m.castShadow = m.receiveShadow = shadow; parent.add(m); return m;
+}
+const ringOf = (n, r, y, cx, cz, turn = 0) => Array.from({ length: n }, (_, i) => [cx + r * Math.cos((i + turn) / n * TAU), y, cz + r * Math.sin((i + turn) / n * TAU)]);
+const dots = (n, r, y, cx, cz) => Array.from({ length: n }, (_, i) => { const q = r * Math.sqrt((i + 0.5) / n), a = i * 2.39996323; return [cx + q * Math.cos(a), y, cz + q * Math.sin(a)]; });
+const dotGeo = new THREE.CircleGeometry(0.72, 10).rotateX(-Math.PI / 2);
+const GZ = 110;                                      // the group's vertical axis is at x = 0, z = 110
+
+// Glass
+const cup = part('cup', 0, 92, GZ);
+add(cup, lathe([[0, 61], [26, 61, 4], [29, 124, 0.9], [27.4, 124, 0.7], [25.6, 67, 5], [0, 66]]), clear('#f4efe8', 0.07), 0, 0, GZ, false).renderOrder = 4;
+
+// Drip tray and its grate
+const tray = part('tray', 0, 40, 120);
+add(tray, solid(rect(126, 60), P([[0, 24], [10, 24, 3], [10, 57, 0.8], [8, 57, 0.8], [8, 28, 2], [0, 28]]), true, true), brushed, 0, 0, 120);
+const grate = part('grate', 0, 59, 120);
+add(grate, solid(rect(124, 58), P([[8, 57], [10, 57, 0.5], [10, 61, 0.8], [7, 61, 0.8], [7, 57], [8, 57]])), chrome, 0, 0, 120);
+many(grate, box(1.9, 65.5, 57.4, 60.8, 0.9, 0.7), chrome, Array.from({ length: 21 }, (_, i) => [(i - 10) * 12, 0, 120]));
+
+// Portafilter
+const pf = part('pf', 0, 198, GZ);
+add(pf, lathe([[0, 174], [13, 174, 2], [29, 183, 5], [35, 190, 4], [35, 208.5, 0.8], [31.4, 208.5, 0.5], [31.4, 188, 2], [0, 186]]), chrome, 0, 0, GZ);
+for (const s of [1, -1]) {                           // the two ears that lock into the group
+  add(pf, box(3.6, 9, 204, 210, 1.5, 0.8), chrome, s * 35.2, 0, GZ);
+  add(pf, tube([[0, 175, GZ], [s * 6, 170, GZ], [s * 13, 162, GZ], [s * 14, 149, GZ]], 4.6, 40), chrome);
+}
+add(pf, rod(10, 166, 176, 3), chrome, 0, 0, GZ);
+{
+  const droop = g => g.rotateX(0.11).translate(0, 195, 142);
+  add(pf, droop(latheZ([[0, -6], [6.4, -6], [6.4, 17, 1], [10, 19, 1], [10, 25, 1], [0, 25]], 48)), chrome);
+  add(pf, droop(latheZ([[0, 25], [9.4, 25, 1.5], [11, 42, 9], [9.8, 70, 14], [12.8, 108, 18], [12.6, 126, 7], [0, 127]], 72)), walnut);
+  add(pf, droop(latheZ([[7.5, 126], [7.5, 128.6, 1], [0, 128.8]], 48)), chrome);
+}
+// Basket, coffee puck
+const basket = part('basket', 0, 200, GZ);
+add(basket, lathe([[0, 189], [27, 189, 3], [30.5, 193, 3], [30.5, 208.6], [35, 208.6, 0.4], [35, 210, 0.6], [30, 210, 0.8], [29.9, 192, 3], [0, 190]]), chrome, 0, 0, GZ);
+many(basket, dotGeo, hole, dots(260, 25, 190.08, 0, GZ), false);
+const puck = part('puck', 0, 197, GZ);
+add(puck, solid(circle(96), P([[0, 190.6], [28.4, 190.6, 1.5], [29.4, 203, 1.4], [26, 203]]), false, true), grounds, 0, 0, GZ);
+
+// Shower screen, gasket, group head
+const screen = part('screen', 0, 212, GZ);
+add(screen, lathe([[0, 210.8], [28, 210.8, 1.2], [29, 214, 0.6], [0, 214]]), chrome, 0, 0, GZ);
+many(screen, dotGeo, hole, dots(300, 25, 214.06, 0, GZ), false);
+add(screen, rod(4.5, 214, 215.6, 0.5, 6), brass, 0, 0, GZ);
+const gasket = part('gasket', 0, 213, GZ);
+add(gasket, lathe([[32, 210.2], [35.5, 210.2, 1.4], [35.5, 215.8, 1.4], [29.6, 215.8, 1.4], [29.6, 210.2, 1.4], [32, 210.2]]), silicone, 0, 0, GZ);
+const group = part('group', 0, 240, 90);
+add(group, lathe([[0, 217], [39.6, 217], [39.6, 202], [44, 202, 1.2], [44, 230, 2.5], [37, 234, 3], [37, 252, 5], [25, 267, 7], [11, 269, 1], [11, 276, 1.5], [0, 276]], 128), chrome, 0, 0, GZ);
+add(group, latheZ([[0, 20], [14.5, 20, 1], [14.5, 46.4], [27, 46.4, 0.8], [27, 53, 1.4], [19, 56, 2], [19, 86]]), chrome, 0, 240, 0);
+for (let i = 0; i < 4; i++) add(group, latheZ([[3.2, 53], [3.2, 56, 0.6], [0, 56]], 6), darkSteel, 22.5 * Math.cos((i + 0.5) * TAU / 4), 240 + 22.5 * Math.sin((i + 0.5) * TAU / 4), 0);
+
+// Steam wand
+const wand = part('wand', 108, 170, 72);
+add(wand, latheZ([[0, 45.6], [16, 45.6, 0.6], [16, 50, 1.4], [0, 50]]), chrome, 108, 215, 0);
+add(wand, new THREE.SphereGeometry(11, 40, 28), chrome, 108, 215, 55);
+add(wand, tube([[108, 215, 58], [108, 206, 72], [108, 168, 84], [108, 122, 96]], 4.2), chrome);
+add(wand, tube([[108, 178, 81.6], [108, 160, 86.2], [108, 146, 89.8]], 6.6, 30), black);
+add(wand, lathe([[0, 108], [2.6, 108, 1], [5.6, 116, 2], [5.6, 124, 1], [0, 124]], 40), chrome, 108, 0, 96);
+
+// Cup-warmer lid with its rail
+const lid = part('lid', 0, 365, -70);
+add(lid, solid(rect(128, 98), P([[0, 358], [12, 358, 1], [12, 367, 1.6], [9, 367, 1], [8, 364.5, 1], [0, 364.5]]), true, true), brushed, 0, 0, -70);
+add(lid, solid(rect(122, 92), wire(10, 388, 2.8)), chrome, 0, 0, -70);
+many(lid, rod(2.6, 364, 388, 0.5, 20), chrome, [[-132, 0, -140], [-132, 0, -70], [-132, 0, 0], [132, 0, -140], [132, 0, -70], [132, 0, 0], [-60, 0, 32], [60, 0, 32], [-60, 0, -172], [60, 0, -172]]);
+many(lid, box(100, 1.1, 364.4, 365.8, 1, 0.6), chrome, Array.from({ length: 13 }, (_, i) => [0, 0, -70 + (i - 6) * 13]));
+
+// Water tank
+const tank = part('tank', 0, 200, -142);
+add(tank, box(86, 26, 66, 268, 7, 2), std({ color: '#8fc6d8', roughness: 0.04, transparent: true, opacity: 0.26, depthWrite: false }), 0, 0, -142, false).renderOrder = 1;
+add(tank, solid(rect(80, 20), P([[0, 62], [10, 62, 4], [10, 340, 0.6], [7.6, 340, 0.6], [7.6, 65, 3], [0, 65]]), true, true), clear('#dcebf0', 0.10), 0, 0, -142, false).renderOrder = 2;
+add(tank, box(91, 31, 339, 346, 10, 1.6), black, 0, 0, -142);
+add(tank, tube([[-30, 344, -142], [-26, 352, -142], [0, 354, -142], [26, 352, -142], [30, 344, -142]], 2.6, 50), chrome);
+
+// Shell: both sides and the back in one bent sheet
+const shell = part('shell', 0, 200, -80);
+{
+  const s = new THREE.Shape(), R = 22, X = 139.2, x = 137, B = 179.2, b = 177;   // drawn flat, y = -z
+  s.moveTo(X, -39); s.lineTo(X, B - R); s.quadraticCurveTo(X, B, X - R, B); s.lineTo(-X + R, B); s.quadraticCurveTo(-X, B, -X, B - R); s.lineTo(-X, -39);
+  s.lineTo(-x, -39); s.lineTo(-x, b - R); s.quadraticCurveTo(-x, b, -x + R, b); s.lineTo(x - R, b); s.quadraticCurveTo(x, b, x, b - R); s.lineTo(x, -39); s.closePath();
+  add(shell, extrude(s, 314.6).rotateX(-Math.PI / 2), enamel, 0, 41.4, 0);
+  const slots = [];
+  for (const side of [-1, 1]) for (let i = 0; i < 9; i++) slots.push([side * 140, 92 + i * 11, -86]);
+  many(shell, box(0.5, 48, -2, 2, 0.45, 0.2), hole, slots, false);
+  many(shell, latheZ([[0, 0], [4, 0], [4, 2, 0.8], [0, 2]], 24).rotateY(Math.PI / 2), chrome, [[139.6, 60, 22], [139.6, 338, 22], [139.6, 60, -150], [139.6, 338, -150]]);
+}
+
+// Front panel: gauge, buttons, steam knob
+const panel = part('panel', 0, 200, 43);
+const needle = new THREE.Group();
+const lamp = std({ color: '#2a1c10', roughness: 0.3, emissive: new THREE.Color(1, 0.50, 0.16), emissiveIntensity: 0 });
+{
+  const s = new THREE.Shape(), X = 139.2, Y0 = 41, Y1 = 356.6, R = 7;
+  s.moveTo(-X + R, Y0); s.lineTo(X - R, Y0); s.quadraticCurveTo(X, Y0, X, Y0 + R); s.lineTo(X, Y1 - R); s.quadraticCurveTo(X, Y1, X - R, Y1);
+  s.lineTo(-X + R, Y1); s.quadraticCurveTo(-X, Y1, -X, Y1 - R); s.lineTo(-X, Y0 + R); s.quadraticCurveTo(-X, Y0, -X + R, Y0);
+  const h = new THREE.Path(); h.absarc(0, 240, 17.8, 0, TAU, true); s.holes.push(h);
+  add(panel, extrude(s, 3), brushed, 0, 0, 41.5);
+
+  const dial = painted(512, 512, g => {
+    g.fillStyle = '#f3ecdd'; g.fillRect(0, 0, 512, 512); g.translate(256, 256);
+    g.strokeStyle = '#b8452a'; g.lineWidth = 15; g.beginPath(); g.arc(0, 0, 196, -0.15, 0.62); g.stroke();
+    g.strokeStyle = '#2f7a5a'; g.beginPath(); g.arc(0, 0, 196, -0.98, -0.38); g.stroke();
+    g.strokeStyle = '#231d18'; g.lineCap = 'round';
+    for (let i = 0; i <= 32; i++) {
+      const a = 2.5 + i / 32 * 4.41, big = i % 4 === 0;
+      g.lineWidth = big ? 9 : 4; g.beginPath(); g.moveTo(Math.cos(a) * 178, Math.sin(a) * 178);
+      g.lineTo(Math.cos(a) * (big ? 140 : 158), Math.sin(a) * (big ? 140 : 158)); g.stroke();
+    }
+  });
+  add(panel, latheZ([[29, 0], [29, 9, 2.5], [24, 9, 1.2], [23.6, 4]]), chrome, -85, 298, 45.2);
+  add(panel, new THREE.CircleGeometry(24, 64), std({ map: dial, roughness: 0.4 }), -85, 298, 49.6);
+  needle.position.set(-85, 298, 51); panel.add(needle);
+  add(needle, box(0.8, 0.5, -5, 18, 0.4, 0.2), silicone);
+  add(needle, latheZ([[3, -0.5], [3, 1.6, 0.6], [0, 1.6]], 32), black);
+
+  add(panel, latheZ([[0, 0], [21, 0, 0.5], [21, 4, 1], [10, 5, 1], [10, 12], [0, 12]]), chrome, 85, 298, 45.2);
+  add(panel, latheZ([[0, 11], [17, 11, 1.5], [18.5, 20, 4], [16.5, 31, 3], [0, 32]]), walnut, 85, 298, 45.2);
+  for (const x of [-26, 0, 26]) {
+    add(panel, latheZ([[0, 0], [9.5, 0, 0.4], [9.5, 3, 0.8], [8, 3, 0.4], [7.8, 5.5, 1.2], [0, 5.8]], 64), chrome, x, 318, 45.2);
+    add(panel, latheZ([[1.7, 0], [1.7, 0.9, 0.4], [0, 1]], 20), lamp, x, 334, 45.2, false);
+  }
+}
+
+// Boiler lid with the heating element hanging from it
+const cap = part('cap', 0, 280, -30);
+add(cap, lathe([[0, 300], [52, 300, 0.8], [52, 307, 1.4], [40, 308, 2], [30, 315, 6], [0, 317]]), brushed, 0, 0, -30);
+many(cap, rod(3.6, 306, 312, 0.6, 6), darkSteel, ringOf(8, 46.5, 0, 0, -30));
+{
+  const pts = [[-12, 304, -30], [-20, 292, -30]];
+  for (let i = 0; i <= 80; i++) { const a = Math.PI + i / 80 * TAU * 5; pts.push([26 * Math.cos(a), 284 - i * 1.15, -30 + 26 * Math.sin(a)]); }
+  pts.push([-14, 187, -30], [0, 193, -30], [8, 215, -30], [12, 304, -30]);
+  add(cap, tube(pts, 3.1, 640), copper);
+  many(cap, rod(3, 312, 330, 0.8, 24), brass, [[-12, 0, -30], [12, 0, -30]]);
+  add(cap, rod(8, 312, 322, 1.2, 32), black, 0, 0, -10);
+}
+const boiler = part('boiler', 0, 232, -30);
+add(boiler, lathe([[0, 165], [32, 167, 12], [45, 180, 12], [45, 292], [52, 292, 0.8], [52, 299.8, 0.8], [42, 299.8, 0.6], [42, 184, 10], [0, 174]]), copper, 0, 0, -30);
+for (const y of [196, 276]) add(boiler, lathe([[45, y], [46.4, y, 0.5], [46.4, y + 7, 0.5], [45, y + 7]]), brass, 0, 0, -30);
+add(boiler, latheZ([[0, 10], [12, 10], [12, 19.8, 1], [0, 19.8]], 6), brass, 0, 240, 0);
+
+// Control board
+const board = part('board', 98, 165, -40);
+add(board, box(1, 58, 110, 220, 0.6, 0.2), std({ color: '#0f6a52', roughness: 0.42 }), 95, 0, -40);
+for (const [y0, y1, z, hz, d, m] of [[116, 134, -84, 9, 8, black], [116, 134, -62, 9, 8, black], [160, 184, -44, 12, 2, black], [194, 212, -80, 13, 7, enamel], [194, 212, -48, 13, 7, enamel], [150, 156, -82, 8, 1.6, black], [164, 170, -82, 8, 1.6, black], [140, 145, -20, 6, 1.4, brass], [122, 128, -8, 6, 1.4, brass]])
+  add(board, box(d, hz, y0, y1, 1, 0.5), m, 96 + d, 0, z);
+for (const [y, z, r, l] of [[128, -34, 8, 17], [150, -6, 6.5, 14], [172, -8, 6.5, 14], [200, -8, 7.5, 16]]) {
+  const m = add(board, rod(r, 0, l, 1.2, 32), std({ color: '#314a78', roughness: 0.35 }), 96, y, z); m.rotation.z = -Math.PI / 2;
+  const t = add(board, rod(r - 1.4, 0, 0.3, 0.1, 32), chrome, 96 + l, y, z); t.rotation.z = -Math.PI / 2;
+}
+
+// Copper pipe, pump, base
+const pipe = part('pipe', -45, 120, 0);
+add(pipe, tube([[-70, 75, -6], [-70, 80, 10], [-62, 112, 18], [-40, 146, 2], [-22, 154, -18], [-20, 169, -28]], 3.4), copper);
+add(pipe, latheZ([[0, 0], [6, 0, 0.8], [6, 9, 0.8], [0, 9]], 6), brass, -70, 75, -9);
+add(pipe, rod(6, 157, 167, 0.8, 6), brass, -20, 0, -26);
+const pump = part('pump', -70, 75, -60);
+add(pump, box(23, 23, 52, 98, 4, 1.6), black, -70, 0, -60);
+add(pump, latheZ([[0, -36], [18, -36, 1], [18, 36, 1], [0, 36]]), copper, -70, 75, -60);
+for (const z of [-26, 24]) add(pump, box(26, 1.2, 49, 101, 1, 0.5), brushed, -70, 0, z - 59);
+add(pump, latheZ([[0, -52], [6, -52, 1], [6, -44], [12, -44, 1], [12, 42, 1], [7, 44, 1], [7, 51, 1], [0, 51]]), brass, -70, 75, -60);
+const base = part('base', 0, 28, 0);
+add(base, solid(rect(130, 100), P([[0, 18], [10, 18, 2], [10, 40, 1.2], [8, 40, 0.8], [8, 21, 1], [0, 21]]), true, true), darkSteel, 0, 0, -70);
+add(base, box(138, 78, 18, 23, 8, 1), darkSteel, 0, 0, 114);
+many(base, rod(5, 21, 50, 1, 24), silicone, [[-86, 0, -78], [-54, 0, -78], [-86, 0, -42], [-54, 0, -42]]);
+many(base, lathe([[0, 0], [15, 0, 2], [13, 14, 2], [9, 18], [0, 18]], 48), black, [[-114, 0, -152], [114, 0, -152], [-114, 0, 164], [114, 0, 164]]);
+
+/* ───────────── the coffee ───────────── */
+const coffee = new THREE.MeshPhysicalMaterial({ color: '#4a1f09', roughness: 0.12, clearcoat: 1, clearcoatRoughness: 0.05, emissive: new THREE.Color(0.060, 0.018, 0.004) });
+const crema = std({ color: '#c98442', roughness: 0.55, emissive: new THREE.Color(0.05, 0.022, 0.006) });
+const FLOOR = 67.2, unit = r => new THREE.CylinderGeometry(r, r, 1, 72).translate(0, 0.5, 0);
+const shot = add(cup, unit(24.6), coffee, 0, FLOOR, GZ, false), foam = add(cup, unit(24.8), crema, 0, FLOOR, GZ, false);
+const ROWS = 48, COLS = 12, streams = [-1, 1].map(side => {
+  const g = new THREE.BufferGeometry(), n = ROWS * (COLS + 1), idx = [];
+  for (let r = 0; r < ROWS - 1; r++) for (let c = 0; c < COLS; c++) { const a = r * (COLS + 1) + c, b = a + COLS + 1; idx.push(a, a + 1, b, a + 1, b + 1, b); }
+  g.setAttribute('position', new THREE.BufferAttribute(new Float32Array(n * 3), 3));
+  g.setAttribute('normal', new THREE.BufferAttribute(new Float32Array(n * 3), 3));
+  g.setIndex(idx);
+  const m = add(machine, g, coffee, 0, 0, 0, false); m.frustumCulled = false; m.userData.side = side;
+  return m;
+});
+const level = t => 27 * (1 - Math.exp(-Math.max(0, t - POUR - 0.13) * 0.6));
+function pourAt(t) {
+  const s = t - POUR, h = level(t), on = h > 0.02, top = Math.min(h * 0.45, 5.5);
+  shot.visible = foam.visible = on;
+  if (on) { shot.scale.y = h - top; foam.scale.y = top; foam.position.y = FLOOR + h - top; }
+  for (const m of streams) {
+    m.visible = s > 0.004;
+    if (!m.visible) continue;
+    const side = m.userData.side, y0 = 150.5, land = FLOOR + h, tip = y0 - 90 * s - 4905 * s * s, y1 = Math.max(land, tip), falling = tip > land;
+    const p = m.geometry.attributes.position, n = m.geometry.attributes.normal, body = Math.min(1, 0.55 + s);
+    for (let r = 0, i = 0; r < ROWS; r++) {
+      const k = r / (ROWS - 1), y = lerp(y0, y1, k), d = y0 - y;
+      let R = 2.5 * body * (0.56 + 0.44 * Math.exp(-d / 16)) * (1 + 0.09 * Math.sin(d * 0.34 - t * 46 + side) * Math.min(1, d / 30));
+      if (falling) R *= Math.sqrt(Math.max(0, 1 - k ** 6));
+      const cx = side * (14 - d * 0.02) + 0.5 * Math.sin(d * 0.07 - t * 8 + side * 2) * d / 80, cz = GZ + 0.4 * Math.sin(d * 0.06 - t * 7) * d / 80;
+      for (let c = 0; c <= COLS; c++, i++) {
+        const a = c / COLS * TAU, x = Math.cos(a), z = Math.sin(a);
+        p.setXYZ(i, cx + x * R, y, cz + z * R); n.setXYZ(i, x, 0, z);
+      }
+    }
+    p.needsUpdate = n.needsUpdate = true;
+  }
+}
+const puff = radial(128, [[0, 'rgba(255,255,255,1)'], [0.4, 'rgba(255,255,255,.4)'], [1, 'rgba(255,255,255,0)']]);
+const steam = Array.from({ length: 12 }, (_, i) => {
+  const s = new THREE.Sprite(new THREE.SpriteMaterial({ map: puff, color: '#ffe9d2', transparent: true, opacity: 0, depthWrite: false, blending: THREE.AdditiveBlending }));
+  s.renderOrder = 6; s.userData.k = i / 12; scene.add(s); return s;
+});
+
+/* ───────────── choreography ───────────── */
+// Away: eases out and in. Back: gathers speed and stops dead.
+const snap = u => { u = clamp(u); return u * u * (2.2 - 1.2 * u); };
+const CUES = {     // leaves at, takes, returns at, takes
+  cup:    [0.35, 0.90, 9.20, 0.40], cupLow: [1.55, 0.75, 9.00, 0.25],
+  tray:   [0.80, 0.90, 9.05, 0.35], grate:  [1.55, 0.60, 8.92, 0.25],
+  pf:     [1.70, 1.20, 8.85, 0.50], basket: [2.80, 0.60, 8.55, 0.32], puck: [3.00, 0.60, 8.40, 0.32],
+  wand:   [2.30, 0.80, 8.75, 0.40], lid:    [2.50, 1.20, 8.78, 0.45], tank: [2.90, 1.20, 8.60, 0.45],
+  screen: [2.90, 0.60, 8.52, 0.36], gasket: [3.10, 0.60, 8.42, 0.34], group: [3.60, 1.00, 8.50, 0.45],
+  shell:  [3.70, 1.10, 8.32, 0.50], panel:  [4.10, 0.90, 8.28, 0.45],
+  cap:    [4.40, 1.00, 8.14, 0.45], board:  [4.50, 0.75, 8.08, 0.45], boiler: [4.80, 0.80, 7.98, 0.45],
+  pipe:   [4.90, 0.70, 7.92, 0.42], pump:   [5.00, 0.70, 7.84, 0.42], base: [5.10, 0.70, 7.75, 0.45]
+};
+const LAND = 9.5;
+const away = (name, t) => { const [a, b, c, d] = CUES[name]; return t < c ? smoother(a, a + b, t) : 1 - snap((t - c) / d); };
+const liftAt = t => LIFT * (t < 8.9 ? smoother(0.7, 5.2, t) : 1 - snap((t - 8.9) / (LAND - 8.9)));
+const HITS = [['shell', 0.7], ['group', 0.8], ['lid', 0.8], ['pf', 1.1], ['cup', 0.5]].map(([n, a]) => [CUES[n][2] + CUES[n][3], a]).concat([[LAND, 2.2]]);
+const jolt = t => HITS.reduce((y, [h, a]) => { const s = t - h; return s > 0 && s < 0.6 ? y + a * Math.exp(-s * 15) * Math.sin(s * 62) * (1 - s / 0.6) : y; }, 0);
+
+const turn = new THREE.Vector3();
+function place(name, t, x, y, z, float, ry = 0) {
+  const g = parts[name], { c, phase } = g.userData;
+  g.rotation.set(0.020 * float * Math.sin(t * 1.1 + phase), ry + 0.045 * float * Math.sin(t * 0.8 + phase * 1.3), 0.018 * float * Math.sin(t * 0.9 + phase * 0.7));
+  turn.copy(c).applyEuler(g.rotation);
+  g.position.set(x + c.x - turn.x, y + 3.2 * float * Math.sin(t * 1.3 + phase) + c.y - turn.y, z + c.z - turn.z);
+}
+const FRONT = 260;                                   // how far out the group's column floats
+function pose(t) {
+  const lift = liftAt(t), a = {};
+  for (const n in CUES) a[n] = away(n, t);
+  machine.position.y = lift + (t > 8 ? Math.max(-lift, jolt(t)) : 0);
+
+  // The column under the group. Things slide clear first, then settle to their height.
+  place('cup', t, 0, 6 * sstep(0, 0.2, a.cup) - 91 * a.cupLow, FRONT * sstep(0, 0.85, a.cup), a.cupLow);
+  const ty = -125 * sstep(0.55, 1, a.tray), tz = FRONT * sstep(0, 0.8, a.tray);
+  place('tray', t, 0, ty, tz, a.grate);
+  place('grate', t, 0, ty + 27 * a.grate, tz, a.grate);
+  const py = -95 * sstep(0.2, 0.9, a.pf), pz = FRONT * sstep(0.35, 1, a.pf);
+  place('pf', t, 0, py, pz, a.basket, -0.70 * sstep(0, 0.28, a.pf) * (1 - sstep(0.5, 1, a.pf)));   // unlocks to the left
+  place('basket', t, 0, py + 75 * a.basket, pz, a.basket);
+  place('puck', t, 0, py + 75 * a.basket + 42 * a.puck, pz, a.puck);
+  const gy = 130 * sstep(0.25, 1, a.group), gz = FRONT * sstep(0, 0.8, a.group);
+  place('group', t, 0, gy, gz, a.group);
+  place('gasket', t, 0, gy - 48 * a.gasket, gz, a.group);
+  place('screen', t, 0, gy - 80 * a.screen, gz, a.group);
+
+  // The body: panel forward, shell back, the rest up and down one line.
+  place('wand', t, 30 * a.wand, 0, 170 * a.wand, a.wand);
+  place('panel', t, 0, 0, 130 * a.panel, a.panel);
+  place('shell', t, 0, 0, -480 * a.shell, a.shell);
+  place('lid', t, 0, 320 * a.lid, 0, a.lid);
+  place('tank', t, 0, 300 * a.tank, -60 * sstep(0.82, 1, a.tank), a.tank * sstep(0.8, 1, a.tank));
+  place('cap', t, 0, 260 * a.cap, 0, a.cap);
+  place('boiler', t, 0, 100 * a.boiler, 0, a.boiler);
+  place('board', t, 45 * a.board, -15 * a.board, 0, a.board);
+  place('pipe', t, 40 * a.pipe, 20 * a.pipe, 75 * a.pipe, a.pipe);
+  place('pump', t, 70 * a.pump, -35 * a.pump, 0, a.pump);
+  place('base', t, 0, -115 * a.base, 0, a.base);
+
+  // Pump on: the lamps light, pressure climbs, coffee follows.
+  const bar = sstep(POUR - 0.3, POUR + 0.7, t);
+  needle.rotation.z = 2.2 - 2.95 * bar - 0.03 * bar * Math.sin(t * 31);
+  lamp.emissiveIntensity = 7 * sstep(POUR - 0.35, POUR - 0.2, t);
+  pourAt(t);
+  const warm = sstep(POUR + 0.5, POUR + 1.5, t);
+  for (const s of steam) {
+    const k = fract(t * 0.42 + s.userData.k), w = s.userData.k * 17;
+    s.visible = warm > 0;
+    s.position.set(20 * Math.sin(w * 3) * (0.5 + k) + 7 * Math.sin(k * 7 + w), 118 + k * 120, GZ + 34 + 12 * Math.cos(w * 5));
+    s.scale.setScalar(26 + 62 * k);
+    s.material.opacity = 0.035 * warm * Math.sin(k * Math.PI) ** 2;
+  }
+
+  const apart = lift / LIFT;
+  contact.material.opacity = (1 - apart) ** 2;
+  key.target.position.set(0, 180 + 260 * apart, -60 * apart);
+  const half = 360 + 560 * apart, sc = key.shadow.camera;
+  sc.left = sc.bottom = -half; sc.right = sc.top = half; sc.updateProjectionMatrix();
+  scene.environmentRotation.y = 0.30 - 0.05 * t;
+}
+
+/* ───────────── camera ───────────── */
+// A curve through [time, value] keys that never overshoots, then softened over ±w seconds.
+function track(w, ...k) {
+  const n = k.length, d = [], m = [];
+  for (let i = 0; i < n - 1; i++) d.push((k[i + 1][1] - k[i][1]) / (k[i + 1][0] - k[i][0]));
+  for (let i = 0; i < n; i++) m.push(i === 0 ? d[0] : i === n - 1 ? d[n - 2] : d[i - 1] * d[i] > 0 ? 2 * d[i - 1] * d[i] / (d[i - 1] + d[i]) : 0);
+  const raw = t => {
+    if (t <= k[0][0]) return k[0][1] + m[0] * (t - k[0][0]);
+    if (t >= k[n - 1][0]) return k[n - 1][1] + m[n - 1] * (t - k[n - 1][0]);
+    let i = 0; while (t > k[i + 1][0]) i++;
+    const h = k[i + 1][0] - k[i][0], x = (t - k[i][0]) / h, x2 = x * x, x3 = x2 * x;
+    return (2 * x3 - 3 * x2 + 1) * k[i][1] + (x3 - 2 * x2 + x) * h * m[i] + (3 * x2 - 2 * x3) * k[i + 1][1] + (x3 - x2) * h * m[i + 1];
+  };
+  return t => { let s = 0, q = 0; for (let i = -4; i <= 4; i++) { const c = 1 + Math.cos(i / 5 * Math.PI); s += c * raw(t + i / 4 * w); q += c; } return s / q; };
+}
+const L = Math.log;
+const CAM = {
+  az:   track(0.3, [0, -40], [1.5, -14], [3, 26], [4.5, 50], [6, 67], [7.7, 86], [8.7, 62], [9.7, 37], [12, 27]),      // degrees round from the front
+  el:   track(0.3, [0, 13], [1.5, 13], [3, 16], [4.5, 14], [6, 12], [7.7, 8.5], [8.7, 9.5], [9.7, 10], [12, 9]),
+  dist: track(0.3, [0, L(430)], [1.5, L(860)], [3, L(1420)], [4.5, L(1900)], [6, L(2130)], [7.7, L(2060)], [8.7, L(1560)], [9.7, L(1210)], [12, L(1080)]),
+  y:    track(0.3, [0, 218], [1.5, 185], [3, 240], [4.5, 292], [6, 298], [7.7, 298], [8.7, 240], [9.7, 192], [12, 188]),
+  z:    track(0.3, [0, 80], [1.5, 130], [3, 110], [4.5, -20], [6, -62], [7.7, -62], [8.7, 0], [9.7, 34], [12, 42]),
+  lens: track(0.3, [0, 0.0075], [1.5, 0.004], [4, 0.0016], [8, 0.0016], [10, 0.0028], [12, 0.003])                   // blur, as a share of the distance
+};
+const aim = new THREE.Vector3(), eye = new THREE.Vector3(), right = new THREE.Vector3(), up = new THREE.Vector3();
+
+/* ───────────── picture ───────────── */
+// Each frame is the average of N renders spread over the shutter, the lens and the light.
+const rt = (w, h, scenePass) => new THREE.WebGLRenderTarget(w, h, { type: THREE.HalfFloatType, minFilter: THREE.LinearFilter, magFilter: THREE.LinearFilter, depthBuffer: scenePass, samples: scenePass ? 4 : 0 });
+const BW = W / 4, BH = H / 4, one = rt(W, H, true), sum = rt(W, H, false), bA = rt(BW, BH, false), bB = rt(BW, BH, false), bC = rt(BW, BH, false);
+const flatScene = new THREE.Scene(), flatCam = new THREE.OrthographicCamera(-1, 1, 1, -1, 0, 1), quad = new THREE.Mesh(new THREE.PlaneGeometry(2, 2));
+quad.frustumCulled = false; flatScene.add(quad);
+const passMat = (uniforms, fragmentShader, extra = {}) => new THREE.ShaderMaterial({ uniforms, fragmentShader, depthTest: false, depthWrite: false,
+  vertexShader: 'varying vec2 vUv; void main(){ vUv = uv; gl_Position = vec4(position.xy, 0.0, 1.0); }', ...extra });
+function pass(material, target) { quad.material = material; renderer.setRenderTarget(target); renderer.render(flatScene, flatCam); }
+
+const addMat = passMat({ t: { value: one.texture }, w: { value: 1 } }, `
+  uniform sampler2D t; uniform float w; varying vec2 vUv;
+  void main(){ vec3 c = texture2D(t, vUv).rgb; if (!(c.r + c.g + c.b < 1.0e5)) c = vec3(0.0); gl_FragColor = vec4(clamp(c, 0.0, 16.0) * w, w); }`,
+  { transparent: true, blending: THREE.CustomBlending, blendEquation: THREE.AddEquation, blendSrc: THREE.OneFactor, blendDst: THREE.OneFactor });
+const brightMat = passMat({ t: { value: sum.texture } }, `
+  uniform sampler2D t; varying vec2 vUv;
+  void main(){
+    vec2 o = vec2(1.0 / ${W}.0, 1.0 / ${H}.0);
+    vec3 c = 0.25 * (texture2D(t, vUv + o).rgb + texture2D(t, vUv - o).rgb + texture2D(t, vUv + vec2(o.x, -o.y)).rgb + texture2D(t, vUv + vec2(-o.x, o.y)).rgb);
+    gl_FragColor = vec4(min(c * smoothstep(1.0, 2.6, max(c.r, max(c.g, c.b))), vec3(6.0)), 1.0);
+  }`);
+const blurMat = passMat({ t: { value: null }, dir: { value: new THREE.Vector2() } }, `
+  uniform sampler2D t; uniform vec2 dir; varying vec2 vUv;
+  void main(){ vec3 c = vec3(0.0); float q = 0.0;
+    for (int i = -8; i <= 8; i++) { float x = float(i), w = exp(-x * x / 24.0); c += texture2D(t, vUv + dir * x).rgb * w; q += w; }
+    gl_FragColor = vec4(c / q, 1.0); }`);
+const gradeMat = passMat({ t: { value: sum.texture }, b1: { value: bA.texture }, b2: { value: bC.texture }, seed: { value: 0 } }, `
+  uniform sampler2D t, b1, b2; uniform float seed; varying vec2 vUv;
+  float hash(vec2 p){ vec3 q = fract(vec3(p.xyx) * 0.1031); q += dot(q, q.yzx + 33.33); return fract((q.x + q.y) * q.z); }
+  void main(){
+    vec3 c = texture2D(t, vUv).rgb + 0.10 * texture2D(b1, vUv).rgb + 0.12 * texture2D(b2, vUv).rgb;
+    c *= 0.92 * mix(1.0, 0.55, smoothstep(0.28, 0.72, length((vUv - 0.5) * vec2(1.0, 0.75))));
+    c = clamp(c * (2.51 * c + 0.03) / (c * (2.43 * c + 0.59) + 0.14), 0.0, 1.0);
+    c = mix(c * 12.92, 1.055 * pow(max(c, vec3(0.0031308)), vec3(1.0 / 2.4)) - 0.055, step(vec3(0.0031308), c));
+    gl_FragColor = vec4(c + (hash(gl_FragCoord.xy + seed * vec2(17.13, 9.71)) - 0.5) * 0.016, 1.0);
+  }`);
+
+function draw(time, N) {
+  time = clamp(Number(time) || 0, 0, SECONDS);
+  renderer.setRenderTarget(sum); renderer.clear();
+  for (let i = 0; i < N; i++) {
+    const t = clamp(time + (fract(0.5 + i * Math.SQRT2) - 0.5) / 60, 0, SECONDS);
+    const j1 = fract(0.5 + i * 0.7548777) - 0.5, j2 = fract(0.5 + i * 0.5698403) - 0.5;
+    pose(t);
+    key.position.copy(key.target.position).add(aim.set(900 + j1 * 150, 1500, 1080 + j2 * 150));
+
+    const az = CAM.az(t) * DEG, el = CAM.el(t) * DEG, d = Math.exp(CAM.dist(t));
+    aim.set(0, CAM.y(t) + liftAt(t), CAM.z(t));
+    eye.set(Math.sin(az) * Math.cos(el), Math.sin(el), Math.cos(az) * Math.cos(el)).multiplyScalar(d).add(aim);
+    camera.position.copy(eye); camera.up.set(0, 1, 0); camera.lookAt(aim);
+    // Shift the eye across the lens; shear the view so the plane in focus stays still.
+    right.set(1, 0, 0).applyQuaternion(camera.quaternion); up.set(0, 1, 0).applyQuaternion(camera.quaternion);
+    const focus = d - 40, r = CAM.lens(t) * d * Math.sqrt((i + 0.5) / N) * (N > 1 ? 1 : 0), q = i * 2.39996323, ox = r * Math.cos(q), oy = r * Math.sin(q);
+    camera.position.addScaledVector(right, ox).addScaledVector(up, oy);
+    camera.updateProjectionMatrix();
+    const e = camera.projectionMatrix.elements;
+    e[8] -= e[0] * ox / focus + j2 * 2 / W;
+    e[9] -= e[5] * oy / focus + j1 * 2 / H;
+    camera.projectionMatrixInverse.copy(camera.projectionMatrix).invert();
+
+    renderer.setRenderTarget(one); renderer.clear(); renderer.render(scene, camera);
+    addMat.uniforms.w.value = 1 / N;
+    pass(addMat, sum);
+  }
+  const blur = (from, to, x, y) => { blurMat.uniforms.t.value = from.texture; blurMat.uniforms.dir.value.set(x / BW, y / BH); pass(blurMat, to); };
+  pass(brightMat, bA);
+  blur(bA, bB, 1, 0); blur(bB, bA, 0, 1);
+  blur(bA, bB, 3.5, 0); blur(bB, bC, 0, 3.5);
+  gradeMat.uniforms.seed.value = Math.round(time * 30);
+  pass(gradeMat, null);
+}
+
+/* ───────────── playback ───────────── */
+let recording = false;
+window.seek = seconds => { recording = true; draw(seconds, 16); renderer.getContext().finish(); };
+
+// Live, the number of renders per frame follows the speed of this computer.
+let samples = 3, began = 0, last = 0, avg = 17, hold = 0;
+draw(0, samples);                                    // get the shaders ready before the clock starts
+requestAnimationFrame(function loop(now) {
+  if (recording) return;
+  if (!began) began = last = now;
+  const dt = now - last; last = now;
+  if (dt > 0 && dt < 250) avg += (dt - avg) * 0.1;
+  if (++hold > 30) {
+    if (avg > 23 && samples > 1) { samples--; hold = 0; }
+    else if (avg < 17.6 && samples < 8) { samples++; hold = 0; }
+  }
+  draw(((now - began) / 1000) % SECONDS, samples);
+  requestAnimationFrame(loop);
+});
+</script>
+</body>
+</html>

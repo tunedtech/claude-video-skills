@@ -1,0 +1,28 @@
+Open Start.html first. Open this folder in Claude Code or Codex and paste these prompts one at a time.
+
+1
+Read SKILL.md and set this project up for me. Check what I already have. Ask before installing anything missing. After approval, install what's needed, run the setup check and show me “Ready to render” only if it passes. If I have to do a step myself, walk me through it, then test again. Keep the project local.
+
+2
+Read SKILL.md. Run node sheet.cjs reference.mp4 frames.jpg and open the image. Who has the advantage at the start? What does the other character have to do instead? What changes at the end? Point to the frames that show it. Use only the local video I provided. If frames.jpg exists already, use a new name.
+
+3
+Give me three original, silent, split-screen story ideas where the person who loses at the start benefits from losing. Give me one race, one basketball idea and one surprise. For each, tell me the unfair advantage, the choice the losing character makes and the last shot. Keep the setting, characters and action distinct from the reference.
+
+4
+Read SKILL.md and race.js. Keep the split screen, dark stadium and headband characters. Replace the race with this story. Red practices easy shots beside a hoop. Blue practices much farther back and misses. Every time he misses he takes another step back. For the last shot both have to shoot from the same long line. Red falls short. Blue sinks it.
+Start with just the opening and closing pictures in story.js. In the opening show where both players start. In the closing picture show both results at once. I need to understand the change with the sound off, without captions. Use the same side view. Give me the two stills first so I can check them before we animate the middle.
+
+Use PLAYER.txt for the drawing rules. Save story.js beside Story.html and run node export.cjs --stills. Show me opening.jpg and ending.jpg.
+
+5
+Read SKILL.md, PLAYER.txt, race.js and the current story.js. Animate the basketball story for the full 16 seconds. Keep the same players and gym. Red makes easy shots, Blue misses and steps farther back as he practices. Show a short break, then both shoot from the same long line. Red falls short. Blue swishes it. Show us what happens to both balls after they drop. Make the arms, legs, ball rotation, gather, jump and follow-through look natural. Use parabolic flight and believable bounces. Leave time for the ending. Make it readable at phone size. Keep it silent for this pass. Replace story.js with the full animation.
+Fix my opening first. I counted three balls on the bottom and can hardly see the one in his hands. One basketball per player, no spare balls on the floor. Make them big and bright, clearly visible in front of their hands. Both players must physically line up on the same gold stripe before the last shot. Show Blue scoring on the last beat at 14.5 seconds. When the ball goes in, flex the net. Use the original court. Include short code comments giving the exact rim, swish and bounce times so I can match the sound. Show me Story.html when it is ready.
+
+Optional revision after prompt 5
+Use only if Blue has moved too close to the hoop. For other stories, describe the specific change you see between your opening picture and the moving version.
+
+Keep the hoop, camera and Red in place. Move Blue back to his position in the opening still. For the next shot move him even farther back. Mark both distances on the floor. Keep the same final shooting line for both players. Update story.js and show me the new preview before export.
+
+6
+Read SKILL.md. Check story.js in the player. Line up the sound in effects.cjs with my animation. Run node check.cjs. If it reports ready, run node export.cjs mine.mp4 and inspect the MP4 with ffprobe. It should be vertical, 1080 by 1920, 30 fps, 16 seconds with sound. If the file already exists use a new name. Show me the output path. Keep it local.

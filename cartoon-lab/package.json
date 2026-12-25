@@ -1,0 +1,9 @@
+{
+  "name":"cartoon-lab",
+  "version":"1.0.0",
+  "private":true,
+  "description":"Make vertical 3D cartoons locally",
+  "engines":{"node":">=20"},
+  "dependencies":{"playwright-core":"1.56.1"},
+  "scripts":{"preview":"node render.cjs preview","movie":"node render.cjs movie","check":"node render.cjs check"}
+}

@@ -1,0 +1,32 @@
+<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Story player</title>
+<style>
+*{box-sizing:border-box}
+body{margin:0;background:#0e1016;color:#f9fbff;font:500 19px/1.45 -apple-system,BlinkMacSystemFont,Arial,sans-serif}
+main{display:flex;align-items:center;gap:6vw;max-width:1600px;margin:auto;padding:4vh 4vw;min-height:100vh}section{width:59%}h1{font-size:clamp(38px,5vw,84px);letter-spacing:-.065em;line-height:1.03;margin:12px 0 28px}a{color:#88d6ff}small{color:#87dbff;font:bold 16px monospace;text-transform:uppercase;letter-spacing:2px}canvas{border-radius:18px;display:block;background:#10141b;box-shadow:0 5px 40px #050507}#hero{width:min(32vw,48vh)}
+#pair{display:flex;gap:20px}button{font:inherit;cursor:pointer;border:none;border-radius:12px;color:white;background:#222934;padding:15px 24px}button:hover{background:#424956}#pair button{padding:0 0 9px;width:min(27vw,23vh)}#pair canvas{width:100%;margin:0 0 10px;border-radius:12px}footer{display:flex;align-items:center;gap:22px;margin:27px 0 17px;font-variant-numeric:tabular-nums}
+#play{background:#a5dbff;color:#101824;font-weight:700}input{width:55%;accent-color:#89d1ff}p{color:#a9b9cc;font-size:17px}b{color:#f7ca7a}
+@media(max-width:760px){main{flex-direction:column;gap:18px}section{width:95%}#hero{width:30vh}#pair button{width:33%}footer{gap:10px}input{width:38%}}
+</style>
+<main><canvas id="hero" width="1080" height="1920"></canvas><section>
+<small>Stickman Studio &nbsp; / &nbsp; Story preview</small><h1 id="name">Check the ending</h1>
+<div id="pair"><button id="start"><canvas width="540" height="960"></canvas>Opening</button><button id="end"><canvas width="540" height="960"></canvas>Ending</button></div>
+<footer><button id="play">Play</button><input type="range" min="0" max="479" value="15" id="scrub" aria-label="Frame"><span id="clock">0.50 / 16s</span></footer>
+<p id="msg">Silent preview. Use the arrow keys to step through frames. The MP4 includes sound.</p>
+<a href="Start.html">Back to the prompts</a></section></main>
+<script>
+const $=id=>document.getElementById(id),ctx=$('hero').getContext('2d',{alpha:false});let on=false,index=15,zero=0;
+function stop(){on=false;$('play').textContent='Play'}
+function draw(i){index=Math.max(0,Math.min(479,Math.round(i)));drawStory(ctx,index/30);$('scrub').value=index;$('clock').textContent=(index/30).toFixed(2)+' / 16s'}
+function update(){if(!on)return;draw((performance.now()-zero)*.03);if(index>=479)stop();else requestAnimationFrame(update)}
+function launch(){
+['start','end'].forEach((k,i)=>{let t=i?14.5:.5;drawStory($(k).querySelector('canvas').getContext('2d'),t);$(k).onclick=()=>{stop();draw(t*30)}});
+$('play').onclick=()=>{if(on){stop();return}on=true;zero=performance.now()-(index===479?0:index/.03);$('play').textContent='Pause';update()};
+$('scrub').oninput=e=>{stop();draw(+e.target.value)};
+window.onkeydown=e=>{if(['ArrowLeft','ArrowRight'].includes(e.key)){e.preventDefault();stop();draw(index+(e.key==='ArrowLeft'?-1:1))}};draw(15)}
+let mode=location.search.slice(1),sample=['original','attempt','finished'].includes(mode);
+let file=document.createElement('script');file.src=sample?'examples/'+mode+'.js':'story.js';
+$('name').textContent=({original:'First two frames',attempt:'First animation',finished:'One Step Back'})[mode]||'Your story';
+file.onload=()=>{try{launch()}catch(e){$('msg').textContent=e.message}};
+file.onerror=()=>{$('msg').innerHTML='<b>Start with prompt 4.</b> Save story.js next to this page and refresh it. Or <a href="?finished">watch the completed example</a>.'};document.body.append(file)
+</script></html>

@@ -1,0 +1,752 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<link rel="icon" href="data:,">
+<style>
+  html, body { margin: 0; height: 100%; background: #050505; overflow: hidden; }
+  body { display: grid; place-items: center; }
+  canvas { display: block; width: min(100vw, 56.25vh); aspect-ratio: 9 / 16; }
+</style>
+</head>
+<body>
+<canvas id="c" width="1080" height="1920"></canvas>
+<script type="module">
+import * as THREE from '../../three.module.js';
+
+/* ------------------------------------------------------------------ *
+ *  Units: the plug turns about the X axis (y = 0, z = 0).
+ *  The key enters from +X. Pins stand along +Y. The camera is on +Z.
+ *  Every moving part is a pure function of time, so seek() is exact.
+ * ------------------------------------------------------------------ */
+const W = 1080, H = 1920, DURATION = 12;
+const PI = Math.PI;
+
+/* ---------- timing (seconds) ---------- */
+const T_WIPE0 = 1.2, T_WIPE1 = 2.9;     // brass front becomes glass
+const T_ALIGN = 6.7;                    // key seats, every pin splits at the shear line
+const T_TURN0 = 8.0, T_TURN1 = 9.9;     // key turns, bolt is drawn back
+
+/* ---------- lock dimensions ---------- */
+const PIN_X   = [1.45, 0.67, -0.11, -0.89, -1.67];   // first pin met by the key comes first
+const PITCH   = 0.78;
+const CUT     = [0.20, -0.20, 0.36, -0.02, -0.28];   // key cut height under each pin
+const SHEAR   = 0.95;                                // plug radius = shear line height
+const PIN_R   = 0.255, BORE_R = 0.285;
+const REST    = -0.42;                               // pin height with no key under it
+const DRIVER  = 0.95;                                // driver pin length
+const SPRING_TOP = 3.84, BORE_TOP = 4.0;
+const TIP_X = -2.1, TIP_Y = -0.52, BLADE_TOP = 0.55, BLADE_BOT = -0.70;
+const CUT_FLAT = 0.12, CUT_SLOPE = 1.15;
+const GEAR_R = 0.74, GEAR_N = 18;
+
+const BX0 = -3.1, BX1 = 2.7, BY0 = -3.9, BY1 = 5.3;  // body outline
+const ZF = 1.3, ZB = -1.4;                           // front face, back face
+
+/* ---------- small maths ---------- */
+const clamp = (x, a = 0, b = 1) => Math.min(b, Math.max(a, x));
+const sstep = (a, b, x) => { const t = clamp((x - a) / (b - a)); return t * t * (3 - 2 * t); };
+const easeSine = (a, b, x) => 0.5 - 0.5 * Math.cos(PI * clamp((x - a) / (b - a)));
+const smoother = (a, b, x) => { const t = clamp((x - a) / (b - a)); return t * t * t * (t * (6 * t - 15) + 10); };
+
+function rng(seed) {
+  let s = seed >>> 0;
+  return () => {
+    s = (s + 0x6D2B79F5) >>> 0;
+    let t = Math.imul(s ^ (s >>> 15), 1 | s);
+    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+}
+
+// Hermite segment list: [time, value, velocity]
+function hermite(keys, t) {
+  if (t <= keys[0][0]) return keys[0][1];
+  const last = keys[keys.length - 1];
+  if (t >= last[0]) return last[1];
+  let i = 0;
+  while (t > keys[i + 1][0]) i++;
+  const [t0, p0, v0] = keys[i], [t1, p1, v1] = keys[i + 1];
+  const h = t1 - t0, s = (t - t0) / h, s2 = s * s, s3 = s2 * s;
+  return (2 * s3 - 3 * s2 + 1) * p0 + (s3 - 2 * s2 + s) * h * v0
+       + (3 * s2 - 2 * s3) * p1 + (s3 - s2) * h * v1;
+}
+
+// Monotone cubic through [time, value] pairs: smooth, never overshoots
+function track(pts) {
+  const n = pts.length, s = [], keys = [];
+  for (let i = 0; i < n - 1; i++) s.push((pts[i + 1][1] - pts[i][1]) / (pts[i + 1][0] - pts[i][0]));
+  for (let i = 0; i < n; i++) {
+    let v;
+    if (i === 0) v = s[0];
+    else if (i === n - 1) v = s[n - 2] * 0.4;
+    else v = s[i - 1] * s[i] <= 0 ? 0 : 2 * s[i - 1] * s[i] / (s[i - 1] + s[i]);
+    keys.push([pts[i][0], pts[i][1], v]);
+  }
+  return t => hermite(keys, t);
+}
+
+/* ---------- mechanism ---------- */
+
+// Distance the key still has to travel. It advances one pin pitch per beat,
+// so each beat brings one more pin up onto the blade.
+const KEY_TRAVEL = [
+  [0.0, 4.75, -0.50],
+  [2.7, 3.65, -0.35],
+  [3.5, 4 * PITCH, -0.14],
+  [4.3, 3 * PITCH, -0.14],
+  [5.1, 2 * PITCH, -0.14],
+  [5.9, 1 * PITCH, -0.14],
+  [T_ALIGN, 0, -0.30]
+];
+const keyOffset = t => hermite(KEY_TRAVEL, t);
+
+// Height of the key's top edge at position u along the blade
+function bladeTop(u) {
+  if (u < TIP_X) return -9;
+  let y = Math.min(BLADE_TOP, TIP_Y + 1.1 * (u - TIP_X));
+  for (let i = 0; i < 5; i++)
+    y = Math.min(y, CUT[i] + Math.max(0, Math.abs(u - PIN_X[i]) - CUT_FLAT) * CUT_SLOPE);
+  return y;
+}
+
+// Resting height of a pin's tapered tip on the blade: true contact, not a canned move
+function pinHeight(i, offset) {
+  let y = REST;
+  for (let k = -16; k <= 16; k++) {
+    const o = k / 16 * PIN_R;
+    y = Math.max(y, bladeTop(PIN_X[i] + o - offset) - Math.max(0, Math.abs(o) - 0.08) * CUT_SLOPE);
+  }
+  return y;
+}
+
+const turnAngle = t => smoother(T_TURN0, T_TURN1, t) * PI / 2;
+
+/* ---------- renderer ---------- */
+const canvas = document.getElementById('c');
+const renderer = new THREE.WebGLRenderer({
+  canvas, antialias: false, alpha: false, preserveDrawingBuffer: true, powerPreference: 'high-performance'
+});
+renderer.setPixelRatio(1);
+renderer.setSize(W, H, false);
+renderer.toneMapping = THREE.NoToneMapping;      // graded in the final pass
+renderer.shadowMap.enabled = true;
+renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+
+const scene = new THREE.Scene();
+const camera = new THREE.PerspectiveCamera(24, W / H, 3, 90);
+
+/* ---------- studio lighting, drawn as a shader and baked for reflections ---------- */
+{
+  const envScene = new THREE.Scene();
+  const envMat = new THREE.ShaderMaterial({
+    side: THREE.BackSide, depthWrite: false,
+    vertexShader: `
+      varying vec3 vDir;
+      void main(){ vDir = position; gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0); }`,
+    fragmentShader: `
+      varying vec3 vDir;
+      float panel(vec3 d, vec3 c, vec2 h, float s){
+        vec3 n = normalize(c);
+        float k = dot(d, n);
+        if (k <= 0.001) return 0.0;
+        vec3 u = normalize(cross(vec3(0.0, 1.0, 0.001), n));
+        vec3 v = cross(n, u);
+        vec3 p = d / k;
+        vec2 q = abs(vec2(dot(p, u), dot(p, v))) - h;
+        vec2 e = 1.0 - smoothstep(vec2(-s), vec2(s), q);
+        return e.x * e.y;
+      }
+      void main(){
+        vec3 d = normalize(vDir);
+        vec3 c = mix(vec3(0.040, 0.040, 0.046), vec3(0.20, 0.19, 0.18), smoothstep(-0.6, 0.9, d.y));
+        // broad frontal fill
+        c += vec3(1.0, 0.97, 0.93) * 0.42 * pow(max(dot(d, normalize(vec3(-0.15, 0.25, 1.0))), 0.0), 3.0);
+        // key softbox, camera left, falling off toward the floor
+        c += vec3(1.0, 0.95, 0.88) * 2.9 * panel(d, vec3(-0.85, 0.35, 0.6), vec2(0.36, 0.95), 0.10)
+             * mix(0.22, 1.0, smoothstep(-0.35, 0.55, d.y));
+        // overhead bank
+        c += vec3(1.0, 0.98, 0.95) * 4.2 * panel(d, vec3(0.0, 1.0, 0.25), vec2(0.95, 0.42), 0.08);
+        // side bank that lights the keyway face
+        c += vec3(1.0, 0.94, 0.86) * 1.7 * panel(d, vec3(0.85, 0.10, -0.50), vec2(0.55, 0.85), 0.22)
+             * mix(0.35, 1.0, smoothstep(-0.55, 0.35, d.y));
+        // cool edge strip, camera right
+        c += vec3(0.80, 0.90, 1.0) * 5.0 * panel(d, vec3(1.0, 0.10, 0.35), vec2(0.065, 1.2), 0.03);
+        // warm kicker from below
+        c += vec3(1.0, 0.70, 0.42) * 1.1 * panel(d, vec3(-0.3, -0.9, 0.45), vec2(0.6, 0.16), 0.08);
+        gl_FragColor = vec4(c, 1.0);
+      }`
+  });
+  envScene.add(new THREE.Mesh(new THREE.SphereGeometry(10, 48, 32), envMat));
+  const pmrem = new THREE.PMREMGenerator(renderer);
+  scene.environment = pmrem.fromScene(envScene, 0, 0.1, 50).texture;
+  pmrem.dispose();
+}
+
+const sun = new THREE.DirectionalLight(new THREE.Color(1.0, 0.95, 0.88), 2.4);
+sun.position.set(-6, 10, 13);
+sun.castShadow = true;
+sun.shadow.mapSize.set(2048, 2048);
+Object.assign(sun.shadow.camera, { left: -9, right: 9, top: 9, bottom: -9, near: 1, far: 40 });
+sun.shadow.camera.updateProjectionMatrix();
+sun.shadow.bias = -0.0006;
+sun.shadow.normalBias = 0.02;
+sun.shadow.radius = 4;
+scene.add(sun);
+
+const side = new THREE.DirectionalLight(new THREE.Color(0.86, 0.93, 1.0), 0.9);
+side.position.set(10, 5, 9);
+scene.add(side);
+
+/* ---------- brushed metal texture ---------- */
+function brushedTexture() {
+  const S = 1024, cv = document.createElement('canvas');
+  cv.width = cv.height = S;
+  const g = cv.getContext('2d'), r = rng(7);
+  g.fillStyle = 'rgb(205,205,205)';
+  g.fillRect(0, 0, S, S);
+  for (let i = 0; i < 9000; i++) {
+    const x = Math.floor(r() * S), y = r() * S, len = 60 + r() * 420;
+    const v = r() < 0.5 ? 255 : 120;
+    g.fillStyle = `rgba(${v},${v},${v},${0.03 + r() * 0.10})`;
+    const w = r() < 0.85 ? 1 : 2;
+    g.fillRect(x, y, w, len);
+    g.fillRect(x, y - S, w, len);           // wrap so the tile is seamless
+  }
+  const tex = new THREE.CanvasTexture(cv);
+  tex.wrapS = tex.wrapT = THREE.RepeatWrapping;
+  tex.repeat.set(0.35, 0.35);
+  tex.anisotropy = Math.min(8, renderer.capabilities.getMaxAnisotropy());
+  return tex;
+}
+const brushed = brushedTexture();
+
+/* ---------- materials ---------- */
+const lin = (r, g, b) => new THREE.Color().setRGB(r, g, b);
+const metal = (r, g, b, rough, grain = false) => new THREE.MeshStandardMaterial({
+  color: lin(r, g, b), metalness: 1, roughness: rough,
+  ...(grain ? { roughnessMap: brushed, bumpMap: brushed, bumpScale: 0.0009 } : {})
+});
+
+const M = {
+  brass:     metal(0.80, 0.50, 0.19, 0.42, true),
+  cutFace:   metal(0.60, 0.36, 0.135, 0.48, true),
+  bore:      metal(0.20, 0.115, 0.045, 0.42),
+  pocket:    metal(0.13, 0.085, 0.045, 0.55),
+  polished:  metal(0.90, 0.60, 0.25, 0.17),
+  copper:    metal(0.93, 0.42, 0.21, 0.19),
+  steel:     metal(0.62, 0.66, 0.73, 0.17),
+  spring:    metal(0.70, 0.72, 0.76, 0.24),
+  bolt:      metal(0.62, 0.64, 0.67, 0.34, true),
+  gear:      metal(0.52, 0.54, 0.58, 0.28),
+  key:       metal(0.80, 0.79, 0.75, 0.24),
+  strike:    metal(0.115, 0.12, 0.13, 0.46, true),
+  strikeIn:  metal(0.04, 0.042, 0.046, 0.6),
+  dark:      metal(0.03, 0.03, 0.03, 0.6)
+};
+
+/* Glass is the physical material with its shader patched: a wavefront spreads from
+   the keyhole, turning brass into clear glass that keeps only edges and reflections. */
+function glassMaterial({ radius, tint, base, edge, opts }) {
+  const m = new THREE.MeshPhysicalMaterial({ transparent: true, ...opts });
+  const u = {
+    uR: radius,
+    uTint: { value: tint },
+    uBase: { value: base },
+    uEdge: { value: edge }
+  };
+  m.onBeforeCompile = shader => {
+    Object.assign(shader.uniforms, u);
+    shader.vertexShader = shader.vertexShader
+      .replace('#include <common>', '#include <common>\nvarying vec3 vLockPos;')
+      .replace('#include <begin_vertex>',
+        '#include <begin_vertex>\nvLockPos = (modelMatrix * vec4(transformed, 1.0)).xyz;');
+    shader.fragmentShader = shader.fragmentShader
+      .replace('#include <common>', `#include <common>
+        varying vec3 vLockPos;
+        uniform float uR; uniform vec3 uTint; uniform float uBase; uniform float uEdge;`)
+      .replace('#include <metalnessmap_fragment>', `#include <metalnessmap_fragment>
+        float waveDist = distance(vLockPos.xy, vec2(2.8, 0.0));
+        float glassAmt = 1.0 - smoothstep(uR - 0.55, uR, waveDist);
+        diffuseColor.rgb = mix(diffuseColor.rgb, uTint, glassAmt);
+        roughnessFactor = mix(roughnessFactor, 0.06, glassAmt);
+        metalnessFactor *= 1.0 - glassAmt;`)
+      .replace('#include <normal_fragment_maps>', `#include <normal_fragment_maps>
+        normal = normalize(mix(normal, nonPerturbedNormal, glassAmt));`)
+      .replace('#include <opaque_fragment>', `
+        float glint = max(max(totalSpecular.r, totalSpecular.g), totalSpecular.b);
+        float rim = pow(1.0 - abs(dot(normal, normalize(vViewPosition))), 3.0);
+        float glassA = clamp(uBase + rim * 0.42 + glint * 0.9, 0.0, 1.0);
+        diffuseColor.a = mix(1.0, glassA, glassAmt);
+        float wx = (waveDist - uR + 0.28) / 0.09;
+        float wave = exp(-wx * wx) * uEdge;
+        outgoingLight += vec3(1.0, 0.80, 0.50) * wave * 1.5;
+        diffuseColor.a = max(diffuseColor.a, wave * 0.75);
+        #include <opaque_fragment>`);
+  };
+  return m;
+}
+const wipeRadius = { value: -1 };
+M.shell = glassMaterial({
+  radius: wipeRadius, tint: lin(0.10, 0.12, 0.13), base: 0.035, edge: 1,
+  opts: { color: lin(0.80, 0.50, 0.19), metalness: 1, roughness: 0.42,
+          roughnessMap: brushed, bumpMap: brushed, bumpScale: 0.0009 }
+});
+M.plugGlass = glassMaterial({
+  radius: { value: 100 }, tint: lin(0.75, 0.42, 0.13), base: 0.10, edge: 0,
+  opts: { color: 0xffffff, metalness: 0, roughness: 0.08, depthWrite: false }
+});
+
+/* ---------- geometry helpers ---------- */
+const arc = (cx, cy, r, a0, a1, n) => Array.from({ length: n + 1 }, (_, i) => {
+  const a = a0 + (a1 - a0) * i / n;
+  return [cx + r * Math.cos(a), cy + r * Math.sin(a)];
+});
+const circle = (cx, cy, r, n = 128) => arc(cx, cy, r, 0, 2 * PI * (n - 1) / n, n - 1);
+
+// Remove coincident points so bevels never see a zero-length edge
+function clean(pts) {
+  const out = [];
+  for (const p of pts) {
+    const q = out[out.length - 1];
+    if (!q || Math.hypot(p[0] - q[0], p[1] - q[1]) > 1e-4) out.push(p);
+  }
+  const a = out[0], b = out[out.length - 1];
+  if (out.length > 1 && Math.hypot(a[0] - b[0], a[1] - b[1]) < 1e-4) out.pop();
+  return out.map(p => new THREE.Vector2(p[0], p[1]));
+}
+function shape(pts, holes = []) {
+  const s = new THREE.Shape(clean(pts));
+  for (const h of holes) s.holes.push(new THREE.Path(clean(h)));
+  return s;
+}
+const roundRect = (x0, y0, x1, y1, r, n = 10) => [
+  ...arc(x1 - r, y0 + r, r, -PI / 2, 0, n), ...arc(x1 - r, y1 - r, r, 0, PI / 2, n),
+  ...arc(x0 + r, y1 - r, r, PI / 2, PI, n), ...arc(x0 + r, y0 + r, r, PI, 1.5 * PI, n)
+];
+
+// Extrude from z0 to z1; the bevel is cut inward so the outline stays true to size
+function ext(s, z0, z1, b = 0, seg = 2) {
+  const g = new THREE.ExtrudeGeometry(s, b > 0
+    ? { depth: z1 - z0 - 2 * b, bevelEnabled: true, bevelThickness: b, bevelSize: b, bevelOffset: -b, bevelSegments: seg, curveSegments: 1 }
+    : { depth: z1 - z0, bevelEnabled: false, curveSegments: 1 });
+  g.translate(0, 0, z0 + b);
+  return g;
+}
+// Same, along world X. Shape x maps to world -Z, shape y to world Y.
+const extX = (s, x0, x1, b = 0, seg = 2) => ext(s, x0, x1, b, seg).rotateY(PI / 2);
+
+// Turned part with crisp shoulders. Points run bottom to top.
+function lathe(pts, seg = 64) {
+  const v = [];
+  pts.forEach((p, i) => {
+    v.push(new THREE.Vector2(p[0], p[1]));
+    if (i > 0 && i < pts.length - 1) v.push(new THREE.Vector2(p[0], p[1]));
+  });
+  return new THREE.LatheGeometry(v, seg);
+}
+// Turned part whose axis is world X
+const latheX = (pts, seg = 96) => lathe(pts, seg).rotateZ(-PI / 2);
+const disc = (r, x0, x1, c = 0.02) => latheX([[0, x0], [r - c, x0], [r, x0 + c], [r, x1 - c], [r - c, x1], [0, x1]]);
+
+function add(parent, geo, mat, { cast = true, receive = true, order = 0 } = {}) {
+  const m = new THREE.Mesh(geo, mat);
+  m.castShadow = cast; m.receiveShadow = receive; m.renderOrder = order;
+  parent.add(m);
+  return m;
+}
+
+/* ---------- backdrop ---------- */
+const backdrop = new THREE.Mesh(
+  new THREE.BufferGeometry().setAttribute('position',
+    new THREE.Float32BufferAttribute([-1, -1, 0, 3, -1, 0, -1, 3, 0], 3)),
+  new THREE.ShaderMaterial({
+    depthTest: false, depthWrite: false,
+    uniforms: { uLift: { value: 0 } },
+    vertexShader: 'varying vec2 vP; void main(){ vP = position.xy; gl_Position = vec4(position.xy, 1.0, 1.0); }',
+    fragmentShader: `
+      varying vec2 vP; uniform float uLift;
+      void main(){
+        float d = length((vP - vec2(0.15, 0.25)) * vec2(0.75, 1.0));
+        vec3 c = mix(vec3(0.060, 0.054, 0.050), vec3(0.0065, 0.0065, 0.0075), smoothstep(0.0, 1.25, d));
+        gl_FragColor = vec4(c * (1.0 + uLift), 1.0);
+      }`
+  }));
+backdrop.frustumCulled = false;
+backdrop.renderOrder = -100;
+scene.add(backdrop);
+
+/* ---------- lock body: a cutaway brass block behind, a solid front ahead ---------- */
+const bodyL = 0.35;
+{
+  // Upper block, left wall and foot, with the pin bores and mechanism pocket cut out
+  const a = [[BX1, 0.97]];
+  for (const x of PIN_X) a.push([x + BORE_R, 0.97], [x + BORE_R, BORE_TOP], [x - BORE_R, BORE_TOP], [x - BORE_R, 0.97]);
+  a.push([-2.12, 0.97], [-2.12, 1.95], [-2.82, 1.95], [-2.82, -3.2], [-1.98, -3.2], [-1.98, BY0],
+    ...arc(BX0 + bodyL, BY0 + bodyL, bodyL, 1.5 * PI, PI, 20),
+    ...arc(BX0 + bodyL, BY1 - bodyL, bodyL, PI, PI / 2, 20),
+    [BX1, BY1]);
+  add(scene, ext(shape(a), ZB, 0, 0.03), M.cutFace);
+
+  // Lower right block between the plug and the bolt
+  add(scene, ext(shape([
+    [BX1, -0.97], [-2.12, -0.97], [-2.12, -1.25], [1.78, -1.25], [1.78, BY0], [BX1, BY0]
+  ]), ZB, 0, 0.03), M.cutFace);
+
+  // Back wall of the pockets
+  add(scene, new THREE.BoxGeometry(BX1 - BX0 - 0.8, BY1 - BY0 - 0.04, 0.26)
+    .translate((BX0 + BX1) / 2, (BY0 + BY1) / 2, -1.25), M.pocket);
+  add(scene, new THREE.BoxGeometry(0.72, 5.2, 0.26).translate(-2.47, -0.62, -1.25), M.pocket);
+
+  // Half-round bores (rear half only: that is the cutaway)
+  const boreMat = M.bore.clone(); boreMat.side = THREE.BackSide;
+  for (const x of PIN_X) {
+    const h = BORE_TOP - 0.93;
+    add(scene, new THREE.CylinderGeometry(BORE_R, BORE_R, h, 40, 1, true, PI / 2, PI)
+      .translate(x, 0.93 + h / 2, 0), boreMat, { cast: false });
+    // plug that closes the bore and backs the spring
+    add(scene, lathe([[0, SPRING_TOP], [0.24, SPRING_TOP], [0.27, SPRING_TOP + 0.03], [0.27, BORE_TOP], [0, BORE_TOP]], 48)
+      .translate(x, 0, 0), M.polished);
+  }
+  add(scene, new THREE.CylinderGeometry(0.97, 0.97, 4.82, 72, 1, true, PI / 2, PI)
+    .rotateZ(PI / 2).translate(0.29, 0, 0), boreMat, { cast: false });
+
+  // Side plate with the keyhole
+  add(scene, extX(shape(roundRect(-ZF, BY0, -ZB, BY1, 0.10), [circle(0, 0, 0.99)]), BX1, 2.82, 0.03), M.brass, { cast: false });
+  add(scene, latheX([[1.20, 2.81], [1.20, 2.86], [1.15, 2.91], [1.03, 2.91], [0.965, 2.85], [0.965, 2.70]], 128), M.polished);
+
+  // Front of the lock
+  const front = shape([
+    [BX1, BY0], [BX1, BY1],
+    ...arc(BX0 + bodyL, BY1 - bodyL, bodyL, PI / 2, PI, 24),
+    ...arc(BX0 + bodyL, BY0 + bodyL, bodyL, PI, 1.5 * PI, 24)
+  ]);
+  add(scene, ext(front, 0, ZF, 0.09, 3), M.shell, { cast: false, order: 10 });
+
+  // Cap screws that hold the front on
+  const hex = arc(0, 0, 0.095, 0, 2 * PI * 5 / 6, 5);
+  const headGeo = ext(shape(circle(0, 0, 0.19, 64), [hex]), ZF, ZF + 0.075, 0.018);
+  for (const [x, y] of [[-2.66, 4.86], [2.30, 4.86], [-2.62, -3.54], [2.25, -3.46]]) {
+    add(scene, headGeo.clone().translate(x, y, 0), M.steel, { cast: false });
+    add(scene, new THREE.CircleGeometry(0.12, 24).translate(x, y, ZF + 0.012), M.dark, { cast: false });
+    add(scene, new THREE.CylinderGeometry(0.085, 0.085, ZF - 0.02, 32)
+      .rotateX(PI / 2).translate(x, y, ZF / 2), M.steel, { cast: false });
+  }
+}
+
+/* ---------- strike: the frame the bolt locks into ---------- */
+{
+  add(scene, ext(shape([
+    [-3.1, -4.12], [-1.99, -4.12], [-1.99, -5.22], [1.79, -5.22], [1.79, -4.12],
+    [2.82, -4.12], [2.82, -10], [-3.1, -10]
+  ]), ZB, 0.95, 0.06), M.strike);
+  add(scene, new THREE.BoxGeometry(3.9, 1.3, 0.24).translate(-0.1, -4.80, -1.27), M.strikeIn);
+}
+
+/* ---------- plug: everything that turns with the key ---------- */
+const plug = new THREE.Group();
+scene.add(plug);
+
+const slot = roundRect(-0.13, BLADE_BOT - 0.03, 0.13, BLADE_TOP + 0.03, 0.05, 5);
+add(plug, extX(shape(circle(0, 0, 0.94), [slot]), 2.45, 2.83, 0.02), M.polished);
+// Shadow behind the keyway; one-sided, so it is only seen looking in through the slot
+add(plug, new THREE.CircleGeometry(0.90, 48).rotateY(PI / 2).translate(2.445, 0, 0),
+  new THREE.MeshBasicMaterial({ color: 0x030201 }), { cast: false, receive: false });
+add(plug, new THREE.CylinderGeometry(0.945, 0.945, 4.59, 96, 1, true).rotateZ(PI / 2).translate(0.155, 0, 0),
+  M.plugGlass, { cast: false, receive: false, order: 5 });
+add(plug, disc(0.94, -2.22, -2.13), M.polished);
+
+// Pinion on the tail of the plug
+{
+  const p = [], Rf = GEAR_R - 0.09, Ra = GEAR_R + 0.075;
+  for (let k = 0; k < GEAR_N; k++) {
+    const a = k * 2 * PI / GEAR_N;
+    for (const [r, o] of [[Rf, -0.142], [Ra, -0.045], [Ra, 0.045], [Rf, 0.142]])
+      p.push([r * Math.cos(a + o), r * Math.sin(a + o)]);
+  }
+  add(plug, extX(shape(p), -2.68, -2.26, 0.014, 1), M.gear);
+  add(plug, disc(0.36, -2.77, -2.66), M.polished);
+}
+
+/* ---------- key ---------- */
+const key = new THREE.Group();
+plug.add(key);
+{
+  const outline = [];
+  for (let u = TIP_X; u < 3.3; u += 0.02) outline.push([u, bladeTop(u)]);
+  outline.push([3.3, BLADE_TOP], [3.3, BLADE_BOT], [TIP_X + 0.18, BLADE_BOT]);
+  const groove = roundRect(-1.5, -0.53, 2.9, -0.39, 0.069, 8);
+  add(key, ext(shape(outline), -0.06, 0.06), M.key);
+  add(key, ext(shape(outline, [groove]), 0.02, 0.11, 0.014, 1), M.key);
+  add(key, ext(shape(outline, [groove]), -0.11, -0.02, 0.014, 1), M.key);
+
+  const d = PI / 180;
+  const bow = [...arc(4.35, -0.07, 1.3, -155 * d, 155 * d, 120), [2.95, 0.479], [2.95, -0.619]];
+  add(key, ext(shape(bow, [circle(4.8, -0.07, 0.38, 72)]), -0.16, 0.16, 0.05, 3), M.key);
+}
+
+/* ---------- pins and springs ---------- */
+const keyPins = [], driverPins = [], springs = [], seams = [];
+const seamGeo = new THREE.TorusGeometry(PIN_R + 0.012, 0.013, 10, 72).rotateX(PI / 2);
+
+function makeSpring() {
+  const SEG = 220, RS = 8, TURNS = 7.5, R = 0.19, WIRE = 0.034, FLAT = 0.09;
+  const pos = new Float32Array((SEG + 1) * RS * 3), nor = new Float32Array(pos.length), idx = [];
+  for (let i = 0; i < SEG; i++) for (let j = 0; j < RS; j++) {
+    const a = i * RS + j, b = i * RS + (j + 1) % RS, c = a + RS, d = b + RS;
+    idx.push(a, b, c, b, d, c);
+  }
+  const g = new THREE.BufferGeometry();
+  g.setAttribute('position', new THREE.BufferAttribute(pos, 3).setUsage(THREE.DynamicDrawUsage));
+  g.setAttribute('normal', new THREE.BufferAttribute(nor, 3).setUsage(THREE.DynamicDrawUsage));
+  g.setIndex(idx);
+  // Rebuild the coil between two heights, so the wire keeps its thickness as it compresses
+  g.userData.stretch = (y0, y1) => {
+    const span = y1 - y0 - 2 * WIRE, total = TURNS * 2 * PI;
+    for (let i = 0, n = 0; i <= SEG; i++) {
+      const s = i / SEG, a = s * total, ca = Math.cos(a), sa = Math.sin(a);
+      const f = clamp((s - FLAT) / (1 - 2 * FLAT));
+      const y = y0 + WIRE + span * f;
+      const rise = f > 0 && f < 1 ? span / ((1 - 2 * FLAT) * total) : 0;
+      const L = Math.hypot(R, rise), tx = -R * sa / L, ty = rise / L, tz = R * ca / L;
+      const bx = ty * sa, by = tz * ca - tx * sa, bz = -ty * ca;     // T x radial
+      const w = WIRE * Math.min(1, s * 60, (1 - s) * 60);
+      for (let j = 0; j < RS; j++, n += 3) {
+        const q = j / RS * 2 * PI, cq = Math.cos(q), sq = Math.sin(q);
+        const nx = cq * ca + sq * bx, ny = sq * by, nz = cq * sa + sq * bz;
+        nor[n] = nx; nor[n + 1] = ny; nor[n + 2] = nz;
+        pos[n] = R * ca + w * nx; pos[n + 1] = y + w * ny; pos[n + 2] = R * sa + w * nz;
+      }
+    }
+    g.attributes.position.needsUpdate = true;
+    g.attributes.normal.needsUpdate = true;
+  };
+  return g;
+}
+
+for (let i = 0; i < 5; i++) {
+  const len = SHEAR - CUT[i];                     // cut to suit this key: tops meet at the shear line
+  const c = 0.028;
+  const kp = add(plug, lathe([
+    [0, 0], [0.08, 0], [PIN_R, (PIN_R - 0.08) * CUT_SLOPE], [PIN_R, len - c], [PIN_R - c, len], [0, len]
+  ]), M.copper);
+  kp.position.x = PIN_X[i];
+  kp.userData.len = len;
+  keyPins.push(kp);
+
+  const dp = add(scene, lathe([
+    [0, 0], [PIN_R - c, 0], [PIN_R, c], [PIN_R, DRIVER - c], [PIN_R - c, DRIVER], [0, DRIVER]
+  ]), M.steel);
+  dp.position.x = PIN_X[i];
+  driverPins.push(dp);
+
+  const sp = add(scene, makeSpring(), M.spring);
+  sp.position.x = PIN_X[i];
+  sp.frustumCulled = false;
+  springs.push(sp);
+
+  const seam = add(scene, seamGeo, new THREE.MeshBasicMaterial({
+    color: lin(1.5, 2.1, 2.5), transparent: true, opacity: 0,
+    blending: THREE.AdditiveBlending, depthWrite: false
+  }), { cast: false, receive: false, order: 7 });
+  seam.position.set(PIN_X[i], SHEAR, 0);
+  seams.push(seam);
+}
+
+/* ---------- shear line: a faint guide, then a bright line when the pins agree ---------- */
+const LINE_X0 = -2.10, LINE_X1 = 2.42, LINE_L = LINE_X1 - LINE_X0;
+const lineMat = (r, g, b) => new THREE.MeshBasicMaterial({
+  color: lin(r, g, b), transparent: true, opacity: 0, blending: THREE.AdditiveBlending, depthWrite: false
+});
+const guide = add(scene, new THREE.BoxGeometry(LINE_L, 0.012, 0.012), lineMat(1.0, 0.80, 0.55), { cast: false, receive: false, order: 6 });
+guide.position.set((LINE_X0 + LINE_X1) / 2, SHEAR, 0.30);
+const beam = add(scene, new THREE.BoxGeometry(LINE_L, 0.020, 0.020), lineMat(1.6, 2.3, 2.8), { cast: false, receive: false, order: 8 });
+beam.position.set(0, SHEAR, 0.305);
+
+/* ---------- bolt, driven by a rack behind the pinion ---------- */
+const bolt = new THREE.Group();
+scene.add(bolt);
+{
+  add(bolt, ext(shape([
+    [-2.74, -2.50], [1.73, -2.50], [1.73, -4.97], [1.65, -5.05],
+    [-1.85, -5.05], [-1.93, -4.97], [-1.93, -3.14], [-2.74, -3.14]
+  ]), -1.06, 0.62, 0.06, 3), M.bolt);
+  // hardened inserts
+  for (const x of [-1.15, 0.95])
+    add(bolt, lathe([[0, 0], [0.20, 0], [0.20, 0.03], [0.175, 0.055], [0, 0.055]], 64)
+      .rotateX(PI / 2).translate(x, -3.30, 0.60), M.polished);
+
+  // Rack teeth sit half a pitch off the gear teeth, so they mesh throughout the turn
+  const p = 2 * PI * GEAR_R / GEAR_N, root = 0.83, tip = 0.665;
+  const r = [[1.08, -3.0], [root, -3.0]];
+  for (let j = -7; j <= 1; j++) {
+    const y = (j + 0.5) * p;
+    r.push([root, y - 0.092], [tip, y - 0.036], [tip, y + 0.036], [root, y + 0.092]);
+  }
+  r.push([root, 0.62], [1.08, 0.62]);
+  add(bolt, extX(shape(r), -2.72, -2.22, 0.012, 1), M.gear);
+}
+
+/* ---------- camera: [time, value], smooth and overshoot-free ---------- */
+const cam = {
+  yaw:   track([[0, 47], [1.5, 38], [3.2, 16], [5.4, 11], [6.7, 6], [7.15, 6], [8.6, 17], [12, 10]]),
+  pitch: track([[0, 15], [1.5, 12], [3.2, 6], [5.4, 4.5], [6.7, 2.5], [7.15, 2.5], [8.6, 6], [12, 4]]),
+  high:  track([[0, 6.8], [1.5, 6.9], [3.2, 9.0], [5.4, 8.4], [6.7, 7.5], [7.15, 7.5], [8.6, 13.2], [12, 13.0]]),
+  x:     track([[0, 2.9], [1.5, 2.4], [3.2, 0.15], [5.4, 0.0], [6.7, -0.1], [7.15, -0.1], [8.6, 0.05], [12, 0.05]]),
+  y:     track([[0, 0.1], [1.5, 0.25], [3.2, 1.0], [5.4, 1.1], [6.7, 1.05], [7.15, 1.05], [8.6, -0.55], [12, -0.5]]),
+  env:   track([[0, 0.28], [3.2, 0.0], [7.15, -0.05], [12, 0.24]])
+};
+const HALF_FOV = Math.tan(12 * PI / 180);
+
+/* ---------- finishing passes: soft bloom, grade, vignette, grain ---------- */
+const target = (w, h, extra = {}) => new THREE.WebGLRenderTarget(w, h, {
+  type: THREE.HalfFloatType, format: THREE.RGBAFormat,
+  minFilter: THREE.LinearFilter, magFilter: THREE.LinearFilter, depthBuffer: false, ...extra
+});
+const rtScene = target(W, H, { depthBuffer: true, samples: 4 });
+const rtA = target(270, 480), rtB = target(270, 480), rtC = target(135, 240), rtD = target(135, 240);
+
+const VERT = 'varying vec2 vUv; void main(){ vUv = position.xy * 0.5 + 0.5; gl_Position = vec4(position.xy, 0.0, 1.0); }';
+const pass = (uniforms, fragmentShader) => new THREE.ShaderMaterial({
+  uniforms, vertexShader: VERT, fragmentShader, depthTest: false, depthWrite: false, toneMapped: false
+});
+const brightPass = pass({ tex: { value: null }, px: { value: new THREE.Vector2(1 / W, 1 / H) } }, `
+  varying vec2 vUv; uniform sampler2D tex; uniform vec2 px;
+  void main(){
+    vec3 s = vec3(0.0);
+    s += min(texture2D(tex, vUv + px * vec2(-1.0, -1.0)).rgb, vec3(6.0));
+    s += min(texture2D(tex, vUv + px * vec2( 1.0, -1.0)).rgb, vec3(6.0));
+    s += min(texture2D(tex, vUv + px * vec2(-1.0,  1.0)).rgb, vec3(6.0));
+    s += min(texture2D(tex, vUv + px * vec2( 1.0,  1.0)).rgb, vec3(6.0));
+    s *= 0.25;
+    float l = max(s.r, max(s.g, s.b));
+    gl_FragColor = vec4(s * smoothstep(1.0, 2.4, l), 1.0);
+  }`);
+const blurPass = pass({ tex: { value: null }, stepv: { value: new THREE.Vector2() } }, `
+  varying vec2 vUv; uniform sampler2D tex; uniform vec2 stepv;
+  void main(){
+    vec3 c = texture2D(tex, vUv).rgb * 0.1621;
+    c += (texture2D(tex, vUv + stepv).rgb       + texture2D(tex, vUv - stepv).rgb)       * 0.1492;
+    c += (texture2D(tex, vUv + stepv * 2.0).rgb + texture2D(tex, vUv - stepv * 2.0).rgb) * 0.1164;
+    c += (texture2D(tex, vUv + stepv * 3.0).rgb + texture2D(tex, vUv - stepv * 3.0).rgb) * 0.0770;
+    c += (texture2D(tex, vUv + stepv * 4.0).rgb + texture2D(tex, vUv - stepv * 4.0).rgb) * 0.0432;
+    c += (texture2D(tex, vUv + stepv * 5.0).rgb + texture2D(tex, vUv - stepv * 5.0).rgb) * 0.0331;
+    gl_FragColor = vec4(c, 1.0);
+  }`);
+const gradePass = pass({
+  tex: { value: rtScene.texture }, b1: { value: rtA.texture }, b2: { value: rtC.texture }, time: { value: 0 }
+}, `
+  varying vec2 vUv; uniform sampler2D tex, b1, b2; uniform float time;
+  float hash(vec2 p){ vec3 q = fract(vec3(p.xyx) * 0.1031); q += dot(q, q.yzx + 33.33); return fract((q.x + q.y) * q.z); }
+  vec3 film(vec3 x){ return clamp((x * (2.51 * x + 0.03)) / (x * (2.43 * x + 0.59) + 0.14), 0.0, 1.0); }
+  void main(){
+    vec3 c = texture2D(tex, vUv).rgb;
+    c += texture2D(b1, vUv).rgb * 0.22 + texture2D(b2, vUv).rgb * 0.26;
+    vec2 q = (vUv - 0.5) * vec2(1.0, 1.15);
+    c *= 1.0 - 0.75 * smoothstep(0.32, 0.86, length(q));
+    c = film(c * 0.92);
+    c = mix(c * 12.92, 1.055 * pow(max(c, vec3(0.0031308)), vec3(1.0 / 2.4)) - 0.055, step(vec3(0.0031308), c));
+    c += (hash(gl_FragCoord.xy + floor(time * 60.0 + 0.5) * vec2(17.0, 29.0)) - 0.5) * 0.013;
+    gl_FragColor = vec4(c, 1.0);
+  }`);
+
+const quadScene = new THREE.Scene(), quadCam = new THREE.Camera();
+const quad = new THREE.Mesh(backdrop.geometry, gradePass);
+quad.frustumCulled = false;
+quadScene.add(quad);
+function runPass(mat, out) {
+  quad.material = mat;
+  renderer.setRenderTarget(out);
+  renderer.render(quadScene, quadCam);
+}
+function blur(src, dst, w, h, spread) {
+  blurPass.uniforms.tex.value = src.texture;
+  blurPass.uniforms.stepv.value.set(spread / w, 0);
+  runPass(blurPass, dst);
+}
+function blurV(src, dst, w, h, spread) {
+  blurPass.uniforms.tex.value = src.texture;
+  blurPass.uniforms.stepv.value.set(0, spread / h);
+  runPass(blurPass, dst);
+}
+
+/* ---------- one exact frame ---------- */
+function draw(t) {
+  // key and pins
+  const d = keyOffset(t);
+  key.position.x = d;
+  for (let i = 0; i < 5; i++) {
+    const y = pinHeight(i, d), split = y + keyPins[i].userData.len;
+    keyPins[i].position.y = y;
+    driverPins[i].position.y = split;
+    springs[i].geometry.userData.stretch(split + DRIVER, SPRING_TOP);
+  }
+
+  // turn: the rack travels exactly the arc length of the pinion
+  const a = turnAngle(t);
+  plug.rotation.x = a;
+  bolt.position.y = GEAR_R * a;
+
+  // brass to glass
+  wipeRadius.value = -1 + 10 * easeSine(T_WIPE0, T_WIPE1, t);
+
+  // the moment everything lines up
+  const hold = 1 - sstep(T_TURN0 - 0.05, T_TURN0 + 0.45, t);
+  const flash = t < T_ALIGN ? 0 : 0.42 + 0.58 * Math.exp(-(t - T_ALIGN) * 2.4);
+  for (let i = 0; i < 5; i++) {
+    const s = T_ALIGN + i * 0.055;
+    seams[i].material.opacity = sstep(s, s + 0.10, t) * flash * hold;
+    seams[i].visible = seams[i].material.opacity > 0.001;
+  }
+  const p = sstep(T_ALIGN, T_ALIGN + 0.34, t);
+  beam.visible = p > 0.001 && hold > 0.001;
+  beam.scale.x = Math.max(p, 0.001);
+  beam.position.x = LINE_X1 - LINE_L * p / 2;
+  beam.material.opacity = flash * hold;
+  guide.material.opacity = 0.34 * sstep(2.5, 3.2, t) * (1 - p);
+  guide.visible = guide.material.opacity > 0.001;
+
+  // camera
+  const yaw = cam.yaw(t) * PI / 180, pitch = cam.pitch(t) * PI / 180;
+  const dist = cam.high(t) / 2 / HALF_FOV, tx = cam.x(t), ty = cam.y(t);
+  camera.position.set(
+    tx + dist * Math.sin(yaw) * Math.cos(pitch),
+    ty + dist * Math.sin(pitch),
+    dist * Math.cos(yaw) * Math.cos(pitch));
+  camera.lookAt(tx, ty, 0);
+  scene.environmentRotation.set(0, cam.env(t), 0);
+  backdrop.material.uniforms.uLift.value = 0.7 * sstep(T_TURN0 + 0.6, T_TURN1 + 0.4, t);
+
+  // render
+  renderer.setRenderTarget(rtScene);
+  renderer.render(scene, camera);
+  brightPass.uniforms.tex.value = rtScene.texture;
+  runPass(brightPass, rtA);
+  blur(rtA, rtB, 270, 480, 1.0);
+  blurV(rtB, rtA, 270, 480, 1.0);
+  blur(rtA, rtD, 135, 240, 1.6);
+  blurV(rtD, rtC, 135, 240, 1.6);
+  gradePass.uniforms.time.value = t;
+  runPass(gradePass, null);
+}
+
+/* ---------- playback ---------- */
+let playing = true;
+window.DURATION = DURATION;
+window.seek = seconds => {
+  playing = false;                                   // a recorder has taken over
+  draw(clamp(Number(seconds) || 0, 0, DURATION));
+};
+
+draw(0);
+let start = null;
+requestAnimationFrame(function tick(now) {
+  if (!playing) return;
+  if (start === null) start = now;
+  draw(((now - start) / 1000) % DURATION);
+  requestAnimationFrame(tick);
+});
+</script>
+</body>
+</html>

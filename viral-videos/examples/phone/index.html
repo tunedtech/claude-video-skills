@@ -1,0 +1,1199 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Pull back</title>
+<style>
+  html, body { margin: 0; height: 100%; background: #000; overflow: hidden; }
+  body { display: flex; align-items: center; justify-content: center; }
+  canvas { display: block; width: min(100vw, calc(100vh * 16 / 9)); height: min(100vh, calc(100vw * 9 / 16)); }
+</style>
+</head>
+<body>
+<img id="app-shot" src="app.png" alt="" hidden>
+<script type="module">
+import * as THREE from '../../three.module.js';
+
+// The app screenshot has to be in hand before anything is drawn, so that every
+// frame, including the very first seek, is exact.
+const appShot = document.getElementById('app-shot');
+if (!appShot.complete) await new Promise(done => { appShot.onload = appShot.onerror = done; });
+if (!appShot.naturalWidth) console.error('app.png could not be loaded, so the phone screen will stay black');
+
+/* ------------------------------------------------------------------------
+   One continuous pull-back. Units are millimetres, the world origin is the
+   centre of the chip's silicon. The camera starts 0.03 mm away and ends
+   372 mm away, then moves in to 256 mm as the phone's screen wakes.
+   Everything in between is really there, nested by scale:
+
+     A  ±0.1 mm   transistor-level lattice      (where the film begins)
+     B  ±0.75 mm  one logic block, like a city
+     C  ±5 mm     the whole silicon die
+     D  ~50 mm    chip package and logic board
+     E            phone, desk, props
+
+   Every frame is a pure function of time, so seek(t) is exact.
+   ------------------------------------------------------------------------ */
+
+const W = 1920, H = 1080, DUR = 12, ASPECT = W / H, RAD = Math.PI / 180;
+const DESK_Y = -5;
+const PHONE = new THREE.Vector3(-9, 0, 36);      // phone centre, seen from the chip
+const CHIP = { x: 9, z: -36 };                   // chip, seen from the phone centre
+
+/* ---------- small helpers ---------- */
+const clamp = (x, a, b) => Math.min(b, Math.max(a, x));
+const mix = (a, b, k) => a + (b - a) * k;
+const sm = (a, b, x) => { const k = clamp((x - a) / (b - a), 0, 1); return k * k * (3 - 2 * k); };
+const sm5 = (a, b, x) => { const k = clamp((x - a) / (b - a), 0, 1); return k * k * k * (k * (6 * k - 15) + 10); };
+const gl1 = x => Number(x).toFixed(4);           // number -> GLSL float literal
+function rng(seed) {
+  let a = seed >>> 0;
+  return () => {
+    a = (a + 0x6D2B79F5) >>> 0;
+    let t = a;
+    t = Math.imul(t ^ (t >>> 15), t | 1);
+    t ^= t + Math.imul(t ^ (t >>> 7), t | 61);
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+}
+const rgb = (r, g, b) => new THREE.Color(r, g, b);
+
+/* ---------- keyframe track: monotone cubic, then gaussian smoothed ---------- */
+function track(keys, sigma) {
+  const n = keys.length, T = keys.map(k => k[0]), V = keys.map(k => k[1]);
+  const del = [], m = [];
+  for (let i = 0; i < n - 1; i++) del.push((V[i + 1] - V[i]) / (T[i + 1] - T[i]));
+  m[0] = del[0]; m[n - 1] = del[n - 2];
+  for (let i = 1; i < n - 1; i++) {
+    m[i] = del[i - 1] * del[i] <= 0 ? 0 : 2 * del[i - 1] * del[i] / (del[i - 1] + del[i]);
+  }
+  const raw = x => {
+    if (x <= T[0]) return V[0] + m[0] * (x - T[0]);
+    if (x >= T[n - 1]) return V[n - 1] + m[n - 1] * (x - T[n - 1]);
+    let i = 0;
+    while (x > T[i + 1]) i++;
+    const h = T[i + 1] - T[i], s = (x - T[i]) / h, s2 = s * s, s3 = s2 * s;
+    return (2 * s3 - 3 * s2 + 1) * V[i] + (s3 - 2 * s2 + s) * h * m[i]
+         + (-2 * s3 + 3 * s2) * V[i + 1] + (s3 - s2) * h * m[i + 1];
+  };
+  const STEP = 1 / 120, N = Math.round(DUR / STEP) + 1, table = new Float64Array(N);
+  for (let i = 0; i < N; i++) {
+    let a = 0, w = 0;
+    for (let k = -15; k <= 15; k++) {
+      const o = k / 15 * 3, g = Math.exp(-0.5 * o * o);
+      a += g * raw(i * STEP + o * sigma); w += g;
+    }
+    table[i] = a / w;
+  }
+  return x => {
+    const f = clamp(x / STEP, 0, N - 1), i = Math.min(N - 2, Math.floor(f));
+    return mix(table[i], table[i + 1], f - i);
+  };
+}
+
+/* ---------- the camera move ---------- */
+const lnD = track([
+  [0, Math.log(0.030)], [1.2, Math.log(0.046)], [2.6, Math.log(0.16)], [4.1, Math.log(1.0)],
+  [5.5, Math.log(6.5)], [6.8, Math.log(28)], [8.0, Math.log(115)], [8.9, Math.log(245)],
+  [9.7, Math.log(325)], [12, Math.log(372)]
+], 0.24);
+const elevation = track([[0, 27], [1.5, 31], [3, 42], [5, 58], [7, 66], [9, 60], [10.5, 53], [12, 50]], 0.4);
+const azimuth = track([[0, -62], [3, -30], [6, 0], [9, 26], [10.5, 34], [12, 38]], 0.4);
+const fieldOfView = track([[0, 40], [2, 38], [5, 31], [6.5, 28], [12, 28]], 0.4);
+const D_END = Math.exp(lnD(DUR));
+// Once the phone has landed the camera moves in on the app. The aim slips toward
+// the near end of the phone so the whole phone stays centred in the frame.
+const CLOSE_D = 256, CLOSE_AIM = 16;
+
+function camAt(t) {
+  const push = sm5(10.4, 11.7, t);
+  const base = Math.exp(lnD(t)), d = Math.exp(mix(lnD(t), Math.log(CLOSE_D), push));
+  const el = elevation(t) * RAD, az = azimuth(t) * RAD, fov = fieldOfView(t);
+  // The aim slides from the chip to the phone's centre in proportion to distance.
+  const w = (base / D_END) * sm(5.5, 9.8, t);
+  const tx = PHONE.x * w + CLOSE_AIM * push * Math.sin(az), ty = 2 * w + 0.07 * d * (1 - sm(0, 5, t)),
+        tz = PHONE.z * w + CLOSE_AIM * push * Math.cos(az);
+  return {
+    d, base, push, fov, tanH: Math.tan(fov * RAD / 2),
+    tgt: new THREE.Vector3(tx, ty, tz),
+    pos: new THREE.Vector3(tx + d * Math.cos(el) * Math.sin(az), ty + d * Math.sin(el), tz + d * Math.cos(el) * Math.cos(az))
+  };
+}
+
+/* ---------- keep geometry out of the camera's way ---------- */
+const SIGHT = [];
+for (let i = 0; i <= 110; i++) {
+  const c = camAt(6.2 * i / 110);
+  for (const f of [0.3, 0.5, 0.68, 0.84, 1, 1.08]) {
+    SIGHT.push([mix(c.tgt.x, c.pos.x, f), mix(c.tgt.y, c.pos.y, f), mix(c.tgt.z, c.pos.z, f), 0.11 * c.d * f]);
+  }
+}
+function isClear(x, y, z, hx, hy, hz) {
+  for (let i = 0; i < SIGHT.length; i++) {
+    const s = SIGHT[i];
+    const dx = Math.max(0, Math.abs(s[0] - x) - hx);
+    const dy = Math.max(0, Math.abs(s[1] - y) - hy);
+    const dz = Math.max(0, Math.abs(s[2] - z) - hz);
+    if (dx * dx + dy * dy + dz * dz < s[3] * s[3]) return false;
+  }
+  return true;
+}
+
+/* ---------- renderer ---------- */
+const renderer = new THREE.WebGLRenderer({ antialias: false, alpha: false, preserveDrawingBuffer: true, powerPreference: 'high-performance' });
+renderer.setPixelRatio(1);
+renderer.setSize(W, H, false);
+renderer.setClearColor(0x040302, 1);
+renderer.toneMapping = THREE.NoToneMapping;
+renderer.shadowMap.enabled = true;
+renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+document.body.appendChild(renderer.domElement);
+const MAX_ANISO = renderer.capabilities.getMaxAnisotropy();
+
+const scene = new THREE.Scene();
+scene.fog = new THREE.FogExp2(0x120804, 0);
+const camera = new THREE.PerspectiveCamera(28, ASPECT, 0.001, 10);
+const cameraPrev = new THREE.PerspectiveCamera(28, ASPECT, 0.001, 10);
+
+const U = { time: { value: 0 } };
+
+/* ---------- studio environment for reflections ---------- */
+{
+  const env = new THREE.Scene();
+  env.background = rgb(0.018, 0.019, 0.024);
+  const panel = (azDeg, elDeg, w, h, r, g, b) => {
+    const a = azDeg * RAD, e = elDeg * RAD;
+    const p = new THREE.Mesh(new THREE.PlaneGeometry(w, h),
+      new THREE.MeshBasicMaterial({ color: rgb(r, g, b), side: THREE.DoubleSide }));
+    p.position.set(Math.cos(e) * Math.sin(a), Math.sin(e), Math.cos(e) * Math.cos(a)).multiplyScalar(8);
+    p.lookAt(0, 0, 0);
+    env.add(p);
+  };
+  panel(205, 58, 6.0, 2.4, 8.0, 7.2, 6.2);
+  panel(300, 42, 2.4, 6.5, 5.0, 6.2, 8.0);
+  panel(95, 36, 2.0, 7.0, 7.0, 4.6, 2.8);
+  panel(150, 74, 1.2, 5.0, 6.0, 6.2, 6.6);
+  panel(20, 82, 3.4, 2.6, 2.6, 2.6, 2.8);
+  panel(20, 14, 9.0, 1.2, 2.2, 2.0, 1.9);
+  panel(230, 12, 9.0, 1.4, 1.6, 2.0, 2.8);
+  const ground = new THREE.Mesh(new THREE.PlaneGeometry(40, 40), new THREE.MeshBasicMaterial({ color: rgb(0.05, 0.034, 0.024), side: THREE.DoubleSide }));
+  ground.rotation.x = -Math.PI / 2; ground.position.y = -4;
+  env.add(ground);
+  const pm = new THREE.PMREMGenerator(renderer);
+  scene.environment = pm.fromScene(env, 0.015, 0.1, 100).texture;
+}
+
+/* ---------- lights ---------- */
+const key = new THREE.DirectionalLight(0xffffff, 2);
+key.castShadow = true;
+key.shadow.mapSize.set(2048, 2048);
+key.shadow.bias = -0.0005;
+scene.add(key, key.target);
+const KEY_DIR = new THREE.Vector3(-0.75, 0.95, -0.1).normalize();
+const ember = new THREE.DirectionalLight(rgb(1, 0.4, 0.12), 0);   // low amber backlight, inside the chip only
+scene.add(ember, ember.target);
+
+/* ---------- material patching ---------- */
+let patchId = 0;
+function patch(mat, { vHead = '', vBody = '', head = '', color = '', rough = '', normal = '', uniforms = {} }) {
+  const id = 'patched-' + (patchId++);
+  mat.customProgramCacheKey = () => id;
+  mat.onBeforeCompile = s => {
+    Object.assign(s.uniforms, uniforms);
+    s.vertexShader = s.vertexShader
+      .replace('#include <common>', '#include <common>\nvarying vec3 vWP;\n' + vHead)
+      .replace('#include <begin_vertex>', `#include <begin_vertex>
+        vec4 kWp = vec4(position, 1.0);
+        #ifdef USE_INSTANCING
+          kWp = instanceMatrix * kWp;
+        #endif
+        vWP = (modelMatrix * kWp).xyz;
+        ` + vBody);
+    s.fragmentShader = s.fragmentShader
+      .replace('#include <common>', '#include <common>\nvarying vec3 vWP;\n' + head)
+      .replace('#include <color_fragment>', '#include <color_fragment>\n' + color)
+      .replace('#include <roughnessmap_fragment>', '#include <roughnessmap_fragment>\n' + rough)
+      .replace('#include <normal_fragment_maps>', '#include <normal_fragment_maps>\n' + normal);
+  };
+  return mat;
+}
+
+/* Boxes with rounded edges faked in the shader, plus fine surface detail that
+   fades away before it can alias. One material per scale level. */
+function chipMaterial({ metal = 1, rough = 0.3, bevel = 0.3, f1 = 1, f2 = 1, detail = 0, iri = 0 }) {
+  return patch(new THREE.MeshStandardMaterial({ color: 0xffffff, metalness: metal, roughness: rough }), {
+    uniforms: {
+      uBevel: { value: bevel }, uF1: { value: f1 }, uF2: { value: f2 },
+      uDetail: { value: detail }, uIri: { value: iri }
+    },
+    vHead: 'varying vec3 vBP; varying vec3 vBH;',
+    vBody: `
+      vec3 kS = vec3(1.0);
+      #ifdef USE_INSTANCING
+        kS = vec3(length(instanceMatrix[0].xyz), length(instanceMatrix[1].xyz), length(instanceMatrix[2].xyz));
+      #endif
+      vBP = position * kS; vBH = 0.5 * kS;`,
+    head: `
+      varying vec3 vBP; varying vec3 vBH;
+      uniform float uBevel, uF1, uF2, uDetail, uIri;
+      float kHash(vec2 p) {
+        p = fract(p * vec2(123.34, 456.21));
+        p += dot(p, p + 45.32);
+        return fract(p.x * p.y);
+      }
+      // x: cell mask, y: per-cell random. Both relax to their mean when cells get small.
+      vec2 kCells(vec2 p) {
+        vec2 w = fwidth(p);
+        float fw = max(w.x, w.y);
+        float fade = 1.0 - smoothstep(0.22, 0.6, fw);
+        vec2 e = abs(fract(p) - 0.5);
+        float m = 1.0 - smoothstep(0.34 - fw * 0.5, 0.42 + fw * 0.5, max(e.x, e.y));
+        return vec2(mix(0.6, m, fade), mix(0.5, kHash(floor(p)), fade));
+      }`,
+    color: `
+      float kTop = smoothstep(0.985, 0.999, vBP.y / vBH.y);
+      vec2 kA = kCells(vWP.xz * uF1);
+      vec2 kB = kCells(vWP.xz * uF2 * vec2(1.0, 0.45));
+      float kTone = (0.35 + 0.75 * kA.x * (0.45 + 1.1 * kA.y)) * (0.62 + 0.62 * kB.x * (0.5 + kB.y));
+      diffuseColor.rgb *= mix(1.0, kTone, kTop * uDetail);
+      float kUp = clamp((vBP.y + vBH.y) / (2.0 * vBH.y), 0.0, 1.0);
+      diffuseColor.rgb *= mix(mix(0.3, 1.0, kUp), 1.0, kTop);
+      vec3 kV = normalize(cameraPosition - vWP);
+      vec3 kIr = 0.5 + 0.5 * cos(6.2832 * (vec3(0.0, 0.33, 0.67)
+        + kV.y * 1.5 + kV.x * 0.8 + kA.y * 0.14 + vWP.x * 0.055 + vWP.z * 0.04));
+      diffuseColor.rgb = mix(diffuseColor.rgb, diffuseColor.rgb * (0.25 + 1.75 * kIr), uIri * kTop);`,
+    rough: `roughnessFactor = clamp(roughnessFactor + kTop * uDetail * (kA.y - 0.5) * 0.3, 0.1, 1.0);`,
+    normal: `
+      {
+        vec3 kQ = vBH - abs(vBP);
+        float kR = max(uBevel * min(vBH.x, min(vBH.y, vBH.z)), 1e-7);
+        vec3 kW = clamp(1.0 - kQ / kR, 0.0, 1.0);
+        vec3 kN = normalize(sign(vBP) * kW * kW + vec3(0.0, 1e-5, 0.0));
+        float kPx = max(length(fwidth(vBP)), 1e-9);
+        vec3 kNv = normalize((viewMatrix * vec4(kN, 0.0)).xyz);
+        normal = normalize(mix(normal, kNv, clamp(0.7 * kR / kPx, 0.0, 1.0)));
+      }`
+  });
+}
+
+/* ---------- instanced boxes ---------- */
+const unitBox = new THREE.BoxGeometry(1, 1, 1);
+class Boxes {
+  constructor() { this.b = []; }
+  add(x, y, z, sx, sy, sz, c) { this.b.push([x, y, z, sx, sy, sz, c]); }
+  /* A block standing on y0, shortened until it clears the camera's path. */
+  stand(x, z, sx, sz, y0, h, c) {
+    for (let k = 0; k < 7; k++) {
+      if (isClear(x, y0 + h / 2, z, sx / 2, h / 2, sz / 2)) { this.add(x, y0 + h / 2, z, sx, h, sz, c); return h; }
+      h *= 0.6;
+    }
+    return 0;
+  }
+  build(mat, shadow = true) {
+    const m = new THREE.InstancedMesh(unitBox, mat, this.b.length), M = new THREE.Matrix4();
+    this.b.forEach((b, i) => {
+      M.makeScale(b[3], b[4], b[5]).setPosition(b[0], b[1], b[2]);
+      m.setMatrixAt(i, M); m.setColorAt(i, b[6]);
+    });
+    m.castShadow = shadow; m.receiveShadow = true; m.frustumCulled = false;
+    return m;
+  }
+}
+
+/* Light-carrying lines. Pulses always travel away from the chip's centre. */
+class Glow {
+  constructor() { this.b = []; }
+  add(x, y, z, sx, sy, sz, phase, speed, base, gain) { this.b.push([x, y, z, sx, sy, sz, phase, speed, base, gain]); }
+  build(freq, gain) {
+    const g = unitBox.clone(), a = new Float32Array(this.b.length * 4);
+    const mat = new THREE.ShaderMaterial({
+      uniforms: { uT: U.time, uFreq: { value: freq }, uGain: { value: gain } },
+      vertexShader: `
+        attribute vec4 aG; varying vec4 vG; varying vec3 vW;
+        void main() {
+          vec4 w = modelMatrix * instanceMatrix * vec4(position, 1.0);
+          vW = w.xyz; vG = aG;
+          gl_Position = projectionMatrix * viewMatrix * w;
+        }`,
+      fragmentShader: `
+        uniform float uT, uFreq, uGain; varying vec4 vG; varying vec3 vW;
+        void main() {
+          float x = fract(length(vW.xz) * uFreq - uT * vG.y + vG.x);
+          float p = pow(x, 7.0) * (1.0 - smoothstep(0.97, 1.0, x));
+          vec3 c = mix(vec3(1.0, 0.27, 0.05), vec3(1.0, 0.62, 0.26), clamp(p * 1.3, 0.0, 1.0));
+          gl_FragColor = vec4(c * (vG.z + p * vG.w) * uGain, 1.0);
+        }`
+    });
+    const m = new THREE.InstancedMesh(g, mat, this.b.length), M = new THREE.Matrix4();
+    this.b.forEach((b, i) => {
+      M.makeScale(b[3], b[4], b[5]).setPosition(b[0], b[1], b[2]);
+      m.setMatrixAt(i, M); a.set(b.slice(6, 10), i * 4);
+    });
+    g.setAttribute('aG', new THREE.InstancedBufferAttribute(a, 4));
+    m.frustumCulled = false;
+    m.userData.gain = mat.uniforms.uGain;
+    return m;
+  }
+}
+
+const COPPER = rgb(0.92, 0.42, 0.2), GOLD = rgb(1.0, 0.68, 0.3), DARK = rgb(0.06, 0.062, 0.075),
+      GRAPHITE = rgb(0.13, 0.14, 0.17), STEEL = rgb(0.46, 0.49, 0.55), BRONZE = rgb(0.5, 0.28, 0.15);
+const pick = (r, list) => list[Math.floor(r() * list.length) % list.length];
+
+/* ======================= level A: the lattice ======================= */
+const levelA = new THREE.Group();
+let glowA;
+{
+  const r = rng(11), solid = new Boxes(), glow = new Glow(), S = 0.1, Y0 = -0.002;
+  solid.add(0, Y0 - 0.0006, 0, 0.2, 0.0012, 0.2, GRAPHITE);
+
+  // the glowing cell array the film opens on
+  for (let i = -4; i <= 4; i++) for (let j = -4; j <= 4; j++) {
+    const x = i * 0.0022, z = j * 0.0022;
+    solid.add(x, -0.0011, z, 0.0018, 0.0018, 0.0018, DARK);
+    glow.add(x, 0.0001 + 0.0002 * r(), z, 0.0011, 0.0009, 0.0011, r() * 0.35, 0.5, 0.12 + 0.35 * r() * r(), 1.7);
+  }
+  for (let k = -5; k < 5; k++) {
+    const c = (k + 0.5) * 0.0022;
+    solid.add(c, -0.0007, 0, 0.00034, 0.0026, 0.0202, COPPER);
+    solid.add(0, -0.0009, c, 0.0202, 0.0022, 0.00034, GOLD);
+  }
+
+  // forest of contacts and fins, taller further out
+  const lanes = [0.0125, 0.0325, 0.0575, 0.0825];
+  const inLane = v => lanes.some(l => Math.abs(Math.abs(v) - l) < 0.0024);
+  for (let i = 0; i < 40; i++) for (let j = 0; j < 40; j++) {
+    const x = (i - 19.5) * 0.005, z = (j - 19.5) * 0.005, m = Math.max(Math.abs(x), Math.abs(z));
+    if (m < 0.0111 || inLane(x) || inLane(z)) continue;
+    const rad = Math.hypot(x, z), q = r();
+    const h = Math.min(0.03, 0.0018 + rad * 0.34 * (0.2 + 0.8 * r()) * clamp(rad / 0.035, 0.35, 1));
+    if (q < 0.42) {
+      solid.stand(x, z, 0.0028 + 0.0014 * r(), 0.0028 + 0.0014 * r(), Y0, h, pick(r, [COPPER, DARK, GRAPHITE, GOLD, DARK]));
+    } else if (q < 0.72) {
+      const c = pick(r, [COPPER, GOLD, STEEL]);
+      for (let k = -1; k <= 1; k++) solid.stand(x + k * 0.00145, z, 0.0008, 0.0042, Y0, h * (0.8 + 0.2 * r()), c);
+    } else {
+      const c = pick(r, [COPPER, GOLD, BRONZE]);
+      for (const a of [-1, 1]) for (const b of [-1, 1]) solid.stand(x + a * 0.0011, z + b * 0.0011, 0.0013, 0.0013, Y0, h * (0.5 + 0.6 * r()), c);
+    }
+  }
+
+  // glowing lanes between them
+  for (const l of lanes) for (const s of [-1, 1]) for (const e of [-1, 1]) {
+    const c = s * l;
+    glow.add(c, Y0 + 0.0005, e * S / 2, 0.0006, 0.0007, S, r(), 0.45, 0.10, 2.2);
+    glow.add(e * S / 2, Y0 + 0.00065, c, S, 0.0007, 0.0006, r(), 0.45, 0.10, 2.2);
+  }
+
+  // stacked metal layers overhead: thin and dense low down, thick and sparse higher up
+  const layers = [[0.0075, 0.0011, 0.006], [0.0125, 0.0017, 0.009], [0.0195, 0.0026, 0.014], [0.029, 0.0038, 0.022], [0.042, 0.0056, 0.034]];
+  layers.forEach(([y, th, pitch], j) => {
+    const alongX = j % 2 === 0, col = j < 2 ? COPPER : j < 4 ? GOLD : BRONZE;
+    const beam = (c, a, b, lit) => {
+      const mid = (a + b) / 2, len = b - a;
+      const x = alongX ? mid : c, z = alongX ? c : mid, sx = alongX ? len : th, sz = alongX ? th : len;
+      if (!isClear(x, y, z, sx / 2, th / 2, sz / 2)) {
+        if (len > pitch * 1.6) { beam(c, a, mid - pitch * 0.08, lit); beam(c, mid + pitch * 0.08, b, lit); }
+        return;
+      }
+      if (lit) glow.add(x, y, z, alongX ? sx : th * 0.5, th * 0.5, alongX ? th * 0.5 : sz, r(), 0.4, 0.14, 2.0);
+      else solid.add(x, y, z, sx, th, sz, col);
+    };
+    for (let c = -S + pitch / 2; c < S; c += pitch) {
+      let p = -S;
+      while (p < S) {
+        const q = Math.min(S, p + pitch * (2 + 8 * r())), use = r(), lit = r() < 0.09;
+        if (use < 0.56 && q - p > pitch * 0.5) beam(c, p, q, lit);
+        p = q + pitch * (0.4 + r());
+      }
+    }
+  });
+  glowA = glow.build(20, 5);
+  levelA.add(solid.build(chipMaterial({ metal: 1, rough: 0.27, bevel: 0.34, f1: 420, f2: 1900, detail: 0.35 })), glowA);
+}
+
+/* ======================= level B: one logic block ======================= */
+const levelB = new THREE.Group();
+let glowB;
+{
+  const r = rng(23), solid = new Boxes(), glow = new Glow(), Y0 = -0.004, P = 0.05;
+  solid.add(0, Y0 - 0.0015, 0, 1.5, 0.003, 1.5, GRAPHITE);
+  const streets = [3, 8, 14, 21, 26];
+  for (let i = 0; i < 30; i++) for (let j = 0; j < 30; j++) {
+    if (i > 12 && i < 17 && j > 12 && j < 17) continue;          // level A lives here
+    if (streets.includes(i) || streets.includes(j)) continue;
+    const x = (i - 14.5) * P, z = (j - 14.5) * P, rad = Math.hypot(x, z);
+    const block = rng(977 + Math.floor(i / 5) * 37 + Math.floor(j / 5) * 101), kind = block();
+    const h = (0.012 + 0.11 * r() * r()) * (0.45 + 0.9 * rad);
+    if (kind < 0.35) {
+      solid.stand(x, z, 0.043, 0.043, Y0, h, pick(r, [GRAPHITE, STEEL, GRAPHITE, BRONZE]));
+      solid.stand(x, z, 0.022, 0.022, Y0, h * 1.3, pick(r, [COPPER, GRAPHITE]));
+    } else if (kind < 0.65) {
+      for (const a of [-1, 1]) for (const b of [-1, 1]) solid.stand(x + a * 0.0118, z + b * 0.0118, 0.019, 0.019, Y0, h * (0.5 + 0.9 * r()), pick(r, [STEEL, GRAPHITE, DARK, COPPER]));
+    } else if (kind < 0.85) {
+      for (let k = -2; k <= 2; k++) solid.stand(x + k * 0.0094, z, 0.0055, 0.046, Y0, h * 0.7, k % 2 ? COPPER : GOLD);
+    } else {
+      for (let k = -1; k <= 1; k++) solid.stand(x, z + k * 0.0155, 0.045, 0.0105, Y0, h * (0.6 + 0.3 * r()), k ? GRAPHITE : STEEL);
+    }
+  }
+  for (const s of streets) {
+    const c = (s - 14.5) * P, inner = Math.abs(c) < 0.1 ? 0.102 : 0;
+    for (const e of [-1, 1]) {
+      const len = 0.75 - inner, mid = e * (inner + len / 2);
+      glow.add(c, Y0 + 0.003, mid, 0.0055, 0.004, len, r(), 0.55, 0.07, 2.2);
+      glow.add(mid, Y0 + 0.0038, c, len, 0.004, 0.0055, r(), 0.55, 0.07, 2.2);
+      for (const o of [-0.0125, 0.0125]) {
+        solid.add(c + o, Y0 + 0.002, mid, 0.005, 0.004, len, COPPER);
+        solid.add(mid, Y0 + 0.0026, c + o, len, 0.004, 0.005, COPPER);
+      }
+    }
+  }
+  [[0.075, 0.007, 0.075], [0.115, 0.013, 0.15], [0.165, 0.022, 0.25]].forEach(([y, th, pitch], j) => {
+    const alongX = j % 2 === 0;
+    const beam = (c, a, b) => {
+      const mid = (a + b) / 2, len = b - a;
+      const x = alongX ? mid : c, z = alongX ? c : mid, sx = alongX ? len : th, sz = alongX ? th : len;
+      if (!isClear(x, y, z, sx / 2, th / 2, sz / 2)) {
+        if (len > pitch) { beam(c, a, mid - 0.004); beam(c, mid + 0.004, b); }
+        return;
+      }
+      solid.add(x, y, z, sx, th, sz, j ? GOLD : COPPER);
+    };
+    for (let c = -0.75 + pitch / 2; c < 0.75; c += pitch) {
+      let p = -0.75;
+      while (p < 0.75) {
+        const q = Math.min(0.75, p + pitch * (1 + 4 * r()));
+        if (r() < 0.4) beam(c, p, q);
+        p = q + pitch * (0.3 + r());
+      }
+    }
+  });
+  glowB = glow.build(2.2, 3.4);
+  levelB.add(solid.build(chipMaterial({ metal: 0.98, rough: 0.32, bevel: 0.22, f1: 60, f2: 260, detail: 0.7, iri: 0.15 })), glowB);
+}
+
+/* ======================= level C: the silicon die ======================= */
+const levelC = new THREE.Group();
+let glowC;
+{
+  const r = rng(5), solid = new Boxes(), glow = new Glow(), N = 40, P = 0.25, Y0 = -0.01;
+  solid.add(0, Y0 - 0.27, 0, 10.2, 0.54, 10.2, rgb(0.07, 0.075, 0.09));
+
+  // recursive floorplan
+  const id = new Int16Array(N * N), regions = [];
+  const palette = [rgb(0.34, 0.42, 0.56), rgb(0.62, 0.42, 0.27), rgb(0.42, 0.34, 0.56), rgb(0.25, 0.48, 0.5), rgb(0.68, 0.57, 0.38), rgb(0.44, 0.47, 0.52)];
+  (function split(x0, z0, x1, z1, depth) {
+    const w = x1 - x0, l = z1 - z0;
+    if (depth === 0 || (Math.max(w, l) <= 6) || (depth < 3 && r() < 0.16)) {
+      const n = regions.length;
+      regions.push({ kind: Math.floor(r() * 4), color: palette[n % palette.length], h: 0.035 + 0.055 * r() });
+      for (let i = x0; i < x1; i++) for (let j = z0; j < z1; j++) id[i * N + j] = n;
+      return;
+    }
+    const k = 0.32 + 0.36 * r();
+    if (w > l) { const c = x0 + Math.round(w * k); split(x0, z0, c, z1, depth - 1); split(c, z0, x1, z1, depth - 1); }
+    else { const c = z0 + Math.round(l * k); split(x0, z0, x1, c, depth - 1); split(x0, c, x1, z1, depth - 1); }
+  })(0, 0, N, N, 6);
+  const at = (i, j) => (i < 0 || j < 0 || i >= N || j >= N) ? -1 : id[i * N + j];
+  for (let i = 0; i < N; i++) for (let j = 0; j < N; j++) {
+    if (i > 16 && i < 23 && j > 16 && j < 23) continue;          // level B lives here
+    const n = at(i, j), R = regions[n], gap = 0.042, x = (i - 19.5) * P, z = (j - 19.5) * P;
+    const xa = x - P / 2 + (at(i - 1, j) !== n ? gap : 0), xb = x + P / 2 - (at(i + 1, j) !== n ? gap : 0);
+    const za = z - P / 2 + (at(i, j - 1) !== n ? gap : 0), zb = z + P / 2 - (at(i, j + 1) !== n ? gap : 0);
+    const w = xb - xa, l = zb - za, cx = (xa + xb) / 2, cz = (za + zb) / 2;
+    if (R.kind === 0) {
+      for (let k = 0; k < 3; k++) solid.stand(cx, za + l * (k + 0.5) / 3, w * 0.97, l / 3 * 0.74, Y0, R.h, R.color);
+    } else if (R.kind === 1) {
+      for (let a = 0; a < 2; a++) for (let b = 0; b < 2; b++) solid.stand(xa + w * (a + 0.5) / 2, za + l * (b + 0.5) / 2, w * 0.45, l * 0.45, Y0, R.h * (0.5 + 0.8 * r()), R.color);
+    } else if (R.kind === 2) {
+      solid.stand(cx, cz, w * 0.96, l * 0.96, Y0, R.h * 0.9, R.color);
+    } else {
+      for (let k = 0; k < 4; k++) solid.stand(xa + w * (k + 0.5) / 4, cz, w / 4 * 0.66, l * 0.97, Y0, R.h, R.color);
+    }
+  }
+  // edge ring and bond pads
+  for (const s of [-1, 1]) {
+    solid.add(s * 5.05, 0, 0, 0.03, 0.05, 10.1, GOLD);
+    solid.add(0, 0, s * 5.05, 10.1, 0.05, 0.03, GOLD);
+  }
+  // top-metal lines that carry light out of the core
+  for (const c of [-2.5, -0.5, 0.5, 2.0]) for (const e of [-1, 1]) {
+    const inner = Math.abs(c) < 0.75 ? 0.76 : 0, len = 4.9 - inner, mid = e * (inner + len / 2);
+    glow.add(c, 0.1, mid, 0.014, 0.01, len, r(), 0.6, 0.05, 1.8);
+    glow.add(mid, 0.103, c, len, 0.01, 0.014, r(), 0.6, 0.05, 1.8);
+  }
+  glowC = glow.build(0.34, 2.6);
+  levelC.add(solid.build(chipMaterial({ metal: 0.96, rough: 0.27, bevel: 0.2, f1: 14, f2: 62, detail: 0.75, iri: 0.8 })), glowC);
+}
+
+/* ---------- shared solid shapes ---------- */
+function roundRect(w, l, r, path) {
+  const x = w / 2, y = l / 2;
+  r = Math.min(r, Math.min(x, y) * 0.98);
+  path.absarc(-x + r, -y + r, r, Math.PI, 1.5 * Math.PI, false);
+  path.absarc(x - r, -y + r, r, 1.5 * Math.PI, 2 * Math.PI, false);
+  path.absarc(x - r, y - r, r, 0, 0.5 * Math.PI, false);
+  path.absarc(-x + r, y - r, r, 0.5 * Math.PI, Math.PI, false);
+  return path;
+}
+/* A flat block with rounded corners and edges, sitting on y = 0. */
+function slab(w, l, h, r, b, curve = 10, steps = 3) {
+  const s = roundRect(w - 2 * b, l - 2 * b, Math.max(0.02, r - b), new THREE.Shape());
+  const g = new THREE.ExtrudeGeometry(s, { depth: h - 2 * b, bevelEnabled: true, bevelThickness: b, bevelSize: b, bevelSegments: steps, curveSegments: curve });
+  g.rotateX(-Math.PI / 2); g.translate(0, b, 0);
+  return g;
+}
+const std = (r, g, b, metalness, roughness, extra = {}) => new THREE.MeshStandardMaterial({ color: rgb(r, g, b), metalness, roughness, ...extra });
+function put(parent, geo, mat, x, y, z, cast = true) {
+  const m = new THREE.Mesh(geo, mat);
+  m.position.set(x, y, z); m.castShadow = cast; m.receiveShadow = true;
+  parent.add(m);
+  return m;
+}
+const M_EPOXY = std(0.022, 0.023, 0.026, 0.0, 0.42), M_CAN = std(0.6, 0.6, 0.62, 1, 0.33), M_STEEL = std(0.42, 0.43, 0.46, 1, 0.36),
+      M_BLACK = std(0.012, 0.012, 0.014, 0.0, 0.3), M_LENS = std(0.01, 0.014, 0.035, 0.0, 0.05), M_COPPER = std(0.9, 0.42, 0.2, 1, 0.3),
+      M_TITAN = std(0.56, 0.53, 0.49, 1, 0.3);
+
+/* ======================= level D: package and logic board ======================= */
+const levelD = new THREE.Group();
+let glowD;
+{
+  const r = rng(77), matte = new Boxes(), metal = new Boxes(), glow = new Glow();
+  const TAN = rgb(0.24, 0.15, 0.085), TIN = rgb(0.68, 0.68, 0.7), CARBON = rgb(0.03, 0.03, 0.034), GRN = rgb(0.012, 0.042, 0.036);
+  const BY = -1.15;                                               // board surface
+
+  matte.add(0, -0.8, 0, 15.5, 0.5, 15.5, GRN);                    // package substrate
+  const cap = (x, y, z, L, w, h, turned, body) => {
+    const s = L * 0.24, o = (L - s) / 2, bl = L - 2 * s;
+    if (turned) {
+      matte.add(x, y + h / 2, z, w * 0.94, h * 0.94, bl, body);
+      for (const e of [-1, 1]) metal.add(x, y + h / 2, z + e * o, w, h, s, TIN);
+    } else {
+      matte.add(x, y + h / 2, z, bl, h * 0.94, w * 0.94, body);
+      for (const e of [-1, 1]) metal.add(x + e * o, y + h / 2, z, s, h, w, TIN);
+    }
+  };
+  for (let k = -9; k <= 9; k++) for (const s of [-1, 1]) {
+    if (Math.abs(k) % 5 === 4) continue;
+    cap(k * 0.62, -0.55, s * 6.05, 0.62, 0.34, 0.3, true, TAN);
+    cap(s * 6.05, -0.55, k * 0.62, 0.62, 0.34, 0.3, false, TAN);
+  }
+  for (let k = -14; k <= 14; k++) for (const s of [-1, 1]) {
+    metal.add(k * 0.5, -0.54, s * 7.2, 0.27, 0.03, 0.27, GOLD);
+    metal.add(s * 7.2, -0.54, k * 0.5, 0.27, 0.03, 0.27, GOLD);
+  }
+  for (const s of [-1, 1]) {                                      // shield frame around the chip
+    metal.add(s * 9, BY + 0.5, 0, 0.32, 1.0, 18.3, TIN);
+    metal.add(0, BY + 0.5, s * 9, 18.3, 1.0, 0.32, TIN);
+  }
+
+  matte.add(1, -1.56, 1, 46, 0.8, 54, rgb(0.01, 0.03, 0.028));    // board body
+
+  // [x, z, width, length, height, metal lid?]
+  const parts = [
+    [-14.5, -2, 9.6, 13, 1.3, 0], [15.5, -6, 8, 8, 1.1, 0], [15, 7, 9, 11, 1.5, 1], [0, 18, 14, 11, 1.4, 0],
+    [-14.5, 15, 9, 10, 1.2, 1], [0, -18.5, 15, 10, 1.7, 1], [-14, -18, 8, 9, 1.1, 0], [14, -19, 9, 10, 1.2, 0], [16.5, 20.5, 8, 7.5, 1.0, 0]
+  ];
+  const taken = [[0, 0, 19.2, 19.2]];
+  for (const [x, z, w, l, h, lid] of parts) {
+    put(levelD, slab(w, l, h, lid ? 0.8 : 0.3, 0.1), lid ? M_CAN : M_EPOXY, x, BY, z);
+    if (lid) put(levelD, slab(w - 1.6, l - 1.6, 0.14, 0.6, 0.04), M_CAN, x, BY + h - 0.02, z);
+    else put(levelD, new THREE.CylinderGeometry(0.32, 0.32, 0.02, 24), M_BLACK, x - w / 2 + 1, BY + h + 0.005, z - l / 2 + 1, false);
+    taken.push([x, z, w + 0.7, l + 0.7]);
+  }
+  for (const [x, z] of [[-20, -24], [22, -24], [-20, 26], [22, 26]]) {
+    put(levelD, new THREE.CylinderGeometry(1.5, 1.5, 0.6, 40), M_CAN, x, BY + 0.3, z);
+    matte.add(x, BY + 0.605, z, 1.5, 0.02, 0.32, CARBON); matte.add(x, BY + 0.606, z, 0.32, 0.02, 1.5, CARBON);
+    taken.push([x, z, 3.6, 3.6]);
+  }
+  let placed = 0;
+  for (let n = 0; n < 9000 && placed < 430; n++) {
+    const L = pick(r, [0.6, 0.6, 1.0, 1.0, 1.6]), w = L * 0.52, turned = r() < 0.5;
+    const x = Math.round((1 + (r() - 0.5) * 44.5) / 0.4) * 0.4, z = Math.round((1 + (r() - 0.5) * 52.5) / 0.4) * 0.4;
+    const sx = turned ? w : L, sz = turned ? L : w;
+    if (taken.some(q => Math.abs(q[0] - x) < (q[2] + sx) / 2 + 0.16 && Math.abs(q[1] - z) < (q[3] + sz) / 2 + 0.16)) continue;
+    taken.push([x, z, sx, sz]); placed++;
+    cap(x, BY, z, L, w, L * 0.48, turned, r() < 0.6 ? TAN : CARBON);
+  }
+
+  // routed copper, painted once into a texture
+  const PX = 60, cv = document.createElement('canvas');
+  cv.width = 46 * PX; cv.height = 54 * PX;
+  const g = cv.getContext('2d'), DIR = [[1, 0], [0.7071, 0.7071], [0, 1], [-0.7071, 0.7071], [-1, 0], [-0.7071, -0.7071], [0, -1], [0.7071, -0.7071]];
+  g.fillStyle = '#0c1f1e'; g.fillRect(0, 0, cv.width, cv.height);
+  for (let i = 0; i < 26; i++) {
+    g.fillStyle = i % 2 ? '#0f2725' : '#0a1a1a';
+    g.fillRect(r() * cv.width, r() * cv.height, (3 + 9 * r()) * PX, (3 + 9 * r()) * PX);
+  }
+  g.lineCap = 'round'; g.lineJoin = 'round';
+  for (let i = 0; i < 230; i++) {
+    const wires = 1 + Math.floor(r() * 7), step = (0.24 + 0.1 * r()) * PX;
+    const x = r() * cv.width, y = r() * cv.height, dirs = [], lens = [];
+    let dir = Math.floor(r() * 4) * 2;
+    for (let k = 0; k < 4; k++) { dirs.push(dir); lens.push((1.5 + 6 * r()) * PX); dir = (dir + (r() < 0.5 ? 1 : 7)) % 8; }
+    g.lineWidth = (0.1 + 0.05 * r()) * PX;
+    g.strokeStyle = r() < 0.82 ? '#1b413c' : '#6b4d26';
+    for (let q = 0; q < wires; q++) {
+      const a = DIR[(dirs[0] + 2) % 8];
+      let px = x + a[0] * q * step, py = y + a[1] * q * step;
+      const sx = px, sy = py;
+      g.beginPath(); g.moveTo(px, py);
+      for (let k = 0; k < 4; k++) { px += DIR[dirs[k]][0] * lens[k]; py += DIR[dirs[k]][1] * lens[k]; g.lineTo(px, py); }
+      g.stroke();
+      for (const [vx, vy] of [[sx, sy], [px, py]]) {
+        g.fillStyle = '#b98a45'; g.beginPath(); g.arc(vx, vy, 0.17 * PX, 0, 7); g.fill();
+        g.fillStyle = '#060b0b'; g.beginPath(); g.arc(vx, vy, 0.075 * PX, 0, 7); g.fill();
+      }
+    }
+  }
+  for (let i = 0; i < 260; i++) {
+    g.fillStyle = '#c0924c';
+    const s = (0.2 + 0.4 * r()) * PX;
+    g.fillRect(r() * cv.width, r() * cv.height, s, s * (r() < 0.5 ? 1 : 1.8));
+  }
+  const tex = new THREE.CanvasTexture(cv);
+  tex.colorSpace = THREE.SRGBColorSpace; tex.anisotropy = Math.min(8, MAX_ANISO);
+  const top = put(levelD, new THREE.PlaneGeometry(46, 54), new THREE.MeshStandardMaterial({ map: tex, metalness: 0.25, roughness: 0.36 }), 1, BY, 1, false);
+  top.rotation.x = -Math.PI / 2;
+
+  // light leaving the chip along the board
+  for (let k = -5; k <= 5; k++) for (const s of [-1, 1]) {
+    const c = k * 1.35, a = 2 + 9 * r(), b = 3 + 10 * r(), dir = c >= 0 ? 1 : -1, w = 0.11, y = BY + 0.03, ph = r();
+    glow.add(s * (9.2 + a / 2), y, c, a, 0.03, w, ph, 0.9, 0.05, 1.5);
+    glow.add(s * (9.2 + a), y, c + dir * b / 2, w, 0.03, b, ph, 0.9, 0.05, 1.5);
+    const a2 = 2 + 8 * r(), b2 = 3 + 8 * r(), p2 = r();
+    glow.add(c, y, s * (9.2 + a2 / 2), w, 0.03, a2, p2, 0.9, 0.05, 1.5);
+    glow.add(c + dir * b2 / 2, y, s * (9.2 + a2), b2, 0.03, w, p2, 0.9, 0.05, 1.5);
+  }
+  glowD = glow.build(0.055, 2.4);
+  levelD.add(
+    matte.build(chipMaterial({ metal: 0, rough: 0.45, bevel: 0.16 })),
+    metal.build(chipMaterial({ metal: 1, rough: 0.3, bevel: 0.3 })),
+    glowD
+  );
+}
+
+/* ======================= level E: the phone ======================= */
+const phone = new THREE.Group();
+phone.position.copy(PHONE);
+const appTex = new THREE.Texture(appShot);
+appTex.colorSpace = THREE.SRGBColorSpace; appTex.anisotropy = MAX_ANISO;
+if (appShot.naturalWidth) appTex.needsUpdate = true;
+// Size of the screenshot in mm once it covers the 67.5 x 145.5 screen, undistorted.
+const appW = appShot.naturalWidth || 1170, appH = appShot.naturalHeight || 2532, appFit = Math.max(67.5 / appW, 145.5 / appH);
+const uScreen = {
+  uOn: { value: -60 }, uEdge: { value: 0 }, uGlass: { value: 0 },
+  tApp: { value: appTex }, uAppSize: { value: new THREE.Vector2(appW * appFit, appH * appFit) }
+};
+const backCover = new THREE.Group();             // slides in and seats over the parts
+const rig = new THREE.Group();                   // phone and everything inside it, turned as one
+const TURN = new THREE.Vector3(PHONE.x, DESK_Y + 3.8, PHONE.z);   // middle of the phone's thickness
+const uRest = { value: 1 };                      // 1 while the phone touches the desk, 0 in the air
+{
+  // titanium band: outer 72 x 150, wall 2.8, height 7.6
+  const B = 0.9, ring = roundRect(72 - 2 * B, 150 - 2 * B, 12 - B, new THREE.Shape());
+  ring.holes.push(roundRect(66.4 + 2 * B, 144.4 + 2 * B, 9.2 + B, new THREE.Path()));
+  const band = new THREE.ExtrudeGeometry(ring, { depth: 7.6 - 2 * B, bevelEnabled: true, bevelThickness: B, bevelSize: B, bevelSegments: 6, curveSegments: 28 });
+  band.rotateX(-Math.PI / 2); band.translate(0, DESK_Y + B, 0);
+  put(phone, band, M_TITAN, 0, 0, 0);
+  put(phone, slab(67.5, 145.5, 0.9, 9.5, 0.1, 20), std(0.1, 0.102, 0.11, 0.7, 0.5), 0, -4.85, 0);
+  put(phone, new THREE.BoxGeometry(0.7, 2.3, 17), M_TITAN, 36.15, -1.2, -15);
+  put(phone, new THREE.BoxGeometry(0.7, 2.3, 9), M_TITAN, -36.15, -1.2, -30);
+  put(phone, new THREE.BoxGeometry(0.7, 2.3, 9), M_TITAN, -36.15, -1.2, -18);
+  put(phone, new THREE.ShapeGeometry(roundRect(9, 2.8, 1.39, new THREE.Shape()), 12), M_BLACK, 0, -1.2, 75.02, false);
+  for (const s of [-1, 1]) for (let k = 0; k < 6; k++) put(phone, new THREE.CircleGeometry(0.62, 20), M_BLACK, s * (10 + k * 2.2), -1.2, 75.02, false);
+
+  // battery with its wrap and ribbon cable
+  put(phone, slab(64, 57, 4.9, 3, 0.7), std(0.15, 0.155, 0.17, 0.55, 0.44), 0, -3.9, 24.5);
+  put(phone, slab(60, 49, 0.12, 2, 0.05), std(0.035, 0.036, 0.042, 0.1, 0.5), 0, 0.98, 26.5);
+  put(phone, slab(8.5, 62, 0.2, 1, 0.06), std(0.34, 0.13, 0.03, 0.1, 0.32), -12, 1.12, 25);
+  for (let k = -3; k <= 3; k++) put(phone, new THREE.BoxGeometry(0.36, 0.03, 60), M_COPPER, -12 + k * 1.05, 1.33, 25, false);
+  put(phone, slab(10.5, 4.2, 1.2, 0.5, 0.12), M_EPOXY, -12, 0.55, -6.5);
+  put(phone, slab(10.5, 4.2, 1.2, 0.5, 0.12), M_EPOXY, -12, 0.95, 56);
+
+  // haptics, port, speaker
+  put(phone, slab(21, 13, 4.6, 1.6, 0.4), M_STEEL, -21.5, -3.9, 63.5);
+  put(phone, slab(15, 8, 0.3, 1, 0.1), M_CAN, -21.5, 0.65, 63.5);
+  put(phone, slab(9.6, 11, 3.8, 1, 0.3), M_CAN, -1, -3.9, 65.5);
+  put(phone, slab(25, 13, 4.5, 1.8, 0.4), M_BLACK, 19, -3.9, 63.5);
+  for (let i = 0; i < 9; i++) for (let j = 0; j < 3; j++) put(phone, new THREE.CylinderGeometry(0.55, 0.55, 0.06, 16), M_STEEL, 11 + i * 2, 0.62, 61.5 + j * 2, false);
+
+  // camera modules
+  for (const z of [-55, -36]) {
+    put(phone, slab(17, 17, 4.8, 3, 0.4), M_STEEL, -23.6, -3.9, z);
+    put(phone, new THREE.CylinderGeometry(6.7, 6.9, 0.6, 64), M_CAN, -23.6, 1.15, z);
+    put(phone, new THREE.CylinderGeometry(5.9, 5.9, 0.1, 64), M_BLACK, -23.6, 1.48, z, false);
+    put(phone, new THREE.TorusGeometry(4.3, 0.18, 10, 64).rotateX(Math.PI / 2), M_STEEL, -23.6, 1.54, z, false);
+    put(phone, new THREE.SphereGeometry(3.4, 40, 20, 0, Math.PI * 2, 0, Math.PI / 2).scale(1, 0.16, 1), M_LENS, -23.6, 1.52, z, false);
+  }
+  put(phone, slab(17, 17, 4.2, 2, 0.3), std(0.05, 0.052, 0.06, 0.6, 0.45), -23.6, -3.9, -17);
+  for (let k = 0; k < 6; k++) put(phone, new THREE.TorusGeometry(2.6 + k * 0.85, 0.27, 8, 72).rotateX(Math.PI / 2), M_COPPER, -23.6, 0.36, -17, false);
+
+  // front sensor strip
+  put(phone, slab(25, 7.4, 4.8, 1.6, 0.3), M_BLACK, 0, -3.9, -67);
+  for (const [x, q] of [[-8, 1.3], [0, 1.0], [7.5, 2.1]]) {
+    put(phone, new THREE.CylinderGeometry(q + 0.5, q + 0.5, 0.3, 40), M_STEEL, x, 1.0, -67);
+    put(phone, new THREE.SphereGeometry(q, 32, 16, 0, Math.PI * 2, 0, Math.PI / 2).scale(1, 0.25, 1), M_LENS, x, 1.14, -67, false);
+  }
+
+  // back cover: sits flush in the band, with an opening for each camera
+  {
+    const b = 0.1, plate = roundRect(67 - 2 * b, 145 - 2 * b, 9.5 - b, new THREE.Shape());
+    for (const z of [-55, -36]) plate.holes.push(new THREE.Path().absarc(-23.6, -z, 6.4 + b, 0, Math.PI * 2, true));
+    const g = new THREE.ExtrudeGeometry(plate, { depth: 0.4 - 2 * b, bevelEnabled: true, bevelThickness: b, bevelSize: b, bevelSegments: 3, curveSegments: 40 });
+    g.rotateX(-Math.PI / 2); g.translate(0, DESK_Y + 7.2 + b, 0);
+    put(backCover, g, std(0.13, 0.125, 0.12, 0.3, 0.42), 0, 0, 0);
+    for (const z of [-55, -36]) {
+      const ring = new THREE.Shape().absarc(0, 0, 6.5, 0, Math.PI * 2, false);
+      ring.holes.push(new THREE.Path().absarc(0, 0, 5.7, 0, Math.PI * 2, true));
+      put(backCover, new THREE.ExtrudeGeometry(ring, { depth: 0.38, bevelEnabled: false, curveSegments: 40 }).rotateX(-Math.PI / 2), M_STEEL, -23.6, DESK_Y + 7.2, z);
+    }
+    phone.add(backCover);
+  }
+
+  // display glass, on the opposite side from the cameras: black until it wakes
+  const glass = new THREE.Mesh(new THREE.PlaneGeometry(72, 150), new THREE.ShaderMaterial({
+    uniforms: uScreen, transparent: true, premultipliedAlpha: true, depthWrite: false,
+    vertexShader: `
+      varying vec2 vP; varying vec3 vW; varying mat3 vTurn;
+      void main() {
+        vec4 w = modelMatrix * vec4(position, 1.0);
+        vTurn = mat3(modelMatrix);
+        vW = w.xyz; vP = vec2(position.x, -position.y);
+        gl_Position = projectionMatrix * viewMatrix * w;
+      }`,
+    fragmentShader: `
+      uniform float uOn, uEdge, uGlass;
+      uniform sampler2D tApp; uniform vec2 uAppSize;
+      varying vec2 vP; varying vec3 vW; varying mat3 vTurn;
+      const vec2 CHIP = vec2(${gl1(CHIP.x)}, ${gl1(CHIP.z)});
+      float hash(vec2 p) { p = fract(p * vec2(123.34, 456.21)); p += dot(p, p + 45.32); return fract(p.x * p.y); }
+      float box(vec2 p, vec2 b, float r) {
+        vec2 q = abs(p) - b + r;
+        return min(max(q.x, q.y), 0.0) + length(max(q, 0.0)) - r;
+      }
+      // The final grade run backwards, so the app comes out of it in its own
+      // colours: these are the same matrices and curve as in mFinal.
+      vec3 ungrade(vec3 c) {
+        mat3 acesIn = mat3(vec3(0.59719, 0.07600, 0.02840), vec3(0.35458, 0.90834, 0.13383), vec3(0.04823, 0.01566, 0.83777));
+        mat3 acesOut = mat3(vec3(1.60475, -0.10208, -0.00327), vec3(-0.53108, 1.10813, -0.07276), vec3(-0.07367, -0.00605, 1.07602));
+        vec3 y = clamp(inverse(acesOut) * c, 0.0, 0.92);
+        vec3 a = 1.0 - 0.983729 * y, b = 0.0245786 - 0.4329510 * y, k = 0.000090537 + 0.238081 * y;
+        vec3 x = (sqrt(b * b + 4.0 * a * k) - b) / (2.0 * a);
+        return max(inverse(acesIn) * x, 0.0) * 0.6;
+      }
+      void main() {
+        // sampled first, while neighbouring pixels still agree on the mip level
+        vec3 app = texture2D(tApp, vec2(vP.x, -vP.y) / uAppSize + 0.5, -0.4).rgb;
+        float px = max(length(fwidth(vP)) * 0.7, 1e-4);
+        float sd = box(vP, vec2(35.15, 74.15), 11.15);
+        float cover = 1.0 - smoothstep(-px, px * 0.2, sd);
+        if (cover <= 0.0) discard;
+
+        // the wave, dissolving through a grid of pixels
+        vec2 cell = floor(vP / 0.9);
+        float front = uOn - length((cell + 0.5) * 0.9 - CHIP) + (hash(cell) - 0.5) * 16.0;
+        float on = smoothstep(0.0, 6.0, front);
+        float lit = 1.0 - smoothstep(-px, px, box(vP, vec2(33.75, 72.75), 9.8));
+        vec3 screen = ungrade(app) * lit;
+        screen += vec3(0.0022);
+        vec2 ce = abs(fract(vP / 0.9) - 0.5);
+        float dots = 1.0 - smoothstep(0.3, 0.42, max(ce.x, ce.y));
+        vec3 spark = vec3(1.0, 0.45, 0.13) * 2.2 * uEdge * lit * dots * exp(-abs(front) / 5.0);
+
+        // glass: soft window reflection, with the edge rolling over
+        vec2 h = vec2(0.05, 0.0);
+        vec2 grad = vec2(box(vP + h.xy, vec2(35.15, 74.15), 11.15), box(vP + h.yx, vec2(35.15, 74.15), 11.15)) - sd;
+        grad /= 0.05;
+        float roll = smoothstep(-1.5, 0.0, sd);
+        vec3 N = normalize(vTurn * vec3(grad.x * roll * 0.75, -grad.y * roll * 0.75, 1.0));
+        vec3 V = normalize(cameraPosition - vW);
+        vec3 R = reflect(-V, N);
+        float F = 0.04 + 0.96 * pow(1.0 - clamp(dot(N, V), 0.0, 1.0), 5.0);
+        float ry = max(R.y, 0.05);
+        float s = (R.x * 0.8 + R.z * 0.6) / ry;
+        float band = (1.0 - smoothstep(-0.90, -0.87, s)) * smoothstep(-1.9, -0.9, s);
+        band += 0.55 * smoothstep(-0.845, -0.835, s) * (1.0 - smoothstep(-0.80, -0.79, s));
+        vec3 refl = vec3(1.0, 0.95, 0.88) * F * uGlass * (0.25 + 1.7 * band + 2.4 * roll);
+        refl *= 1.0 - 0.85 * on * lit;                 // a lit screen outshines the window
+
+        gl_FragColor = vec4((screen * on + spark + refl) * cover, cover);
+      }`
+  }));
+  glass.rotation.x = -Math.PI / 2;
+  glass.position.y = DESK_Y + 7.6 + 0.02;
+  // Placed as it lies once the phone has landed screen up, then turned to the
+  // underside by the same half turn the phone makes in the air.
+  const front = new THREE.Group();
+  front.position.y = 2 * TURN.y;
+  front.rotation.z = Math.PI;
+  front.add(glass);
+  phone.add(front);
+}
+
+/* Cover on, lift, flip, land. A pure function of time, like everything else.
+   Until 9.15 s the rig is exactly at rest; after 10.4 s it is exactly landed. */
+const LIFT = 40, DRIFT = 16, DRIFT_AZ = 32 * RAD;
+function posePhone(t) {
+  // the cover waits out of frame, glides in above the band, then drops into place
+  backCover.visible = t >= 8.3;
+  backCover.position.set(170 * (1 - sm5(8.3, 8.95, t)), 12 * (1 - sm(8.86, 9.12, t)), 0);
+
+  // A half turn about the long axis, so the top of the phone stays the top. The
+  // small drift and swing in the air keep the phone inside the frame.
+  const u = clamp((t - 9.15) / 1.25, 0, 1), air = sm5(0, 0.42, u) * (1 - sm5(0.58, 1, u));
+  rig.rotation.set(0, -20 * RAD * air, Math.PI * sm(0.1, 0.9, u), 'YXZ');
+  rig.position.copy(TURN).applyEuler(rig.rotation).negate().add(TURN);
+  rig.position.x += DRIFT * air * Math.sin(DRIFT_AZ);
+  rig.position.y += LIFT * air;
+  rig.position.z += DRIFT * air * Math.cos(DRIFT_AZ);
+  uRest.value = 1 - sm(0, 26, LIFT * air);
+}
+
+/* ======================= the desk ======================= */
+const world = new THREE.Group();
+{
+  // screen-aligned directions on the desk for the closing frame
+  const az = 38 * RAD, right = [Math.cos(az), -Math.sin(az)], near = [Math.sin(az), Math.cos(az)];
+  const spot = (r, n) => [PHONE.x + right[0] * r + near[0] * n, PHONE.z + right[1] * r + near[1] * n];
+  const cupAt = spot(162, -100), bookAt = spot(-186, -24), bookTurn = 50 * RAD;
+
+  const wood = patch(new THREE.MeshStandardMaterial({ color: 0xffffff, metalness: 0, roughness: 0.45 }), {
+    uniforms: { uRest },
+    head: `
+      uniform float uRest;
+      float wHash(vec2 p) { p = fract(p * vec2(123.34, 456.21)); p += dot(p, p + 45.32); return fract(p.x * p.y); }
+      float wNoise(vec2 p) {
+        vec2 i = floor(p), f = fract(p); f = f * f * (3.0 - 2.0 * f);
+        return mix(mix(wHash(i), wHash(i + vec2(1.0, 0.0)), f.x), mix(wHash(i + vec2(0.0, 1.0)), wHash(i + vec2(1.0, 1.0)), f.x), f.y);
+      }
+      float wFbm(vec2 p) { return 0.5 * wNoise(p) + 0.27 * wNoise(p * 2.03 + 7.1) + 0.15 * wNoise(p * 4.1 + 3.7) + 0.08 * wNoise(p * 8.3 + 1.3); }
+      float wBox(vec2 p, vec2 b, float r) { vec2 q = abs(p) - b + r; return min(max(q.x, q.y), 0.0) + length(max(q, 0.0)) - r; }`,
+    color: `
+      vec2 wQ = vWP.xz - vec2(${gl1(PHONE.x)}, ${gl1(PHONE.z)});
+      // grain runs across the frame, a few degrees off level
+      vec2 wP = vec2(dot(wQ, vec2(${gl1(Math.cos(az - 0.12))}, ${gl1(-Math.sin(az - 0.12))})),
+                     dot(wQ, vec2(${gl1(Math.sin(az - 0.12))}, ${gl1(Math.cos(az - 0.12))}))) * 0.01;
+      float wRow = floor((wP.y + 0.62) / 1.45), wIn = fract((wP.y + 0.62) / 1.45);
+      vec2 wO = wP + vec2(wRow * 5.37, wRow * 2.9);
+      float wWarp = wFbm(vec2(wO.x * 0.4, wO.y * 1.7));
+      float wRing = 0.5 + 0.5 * sin((wO.y * 5.0 + wWarp * 6.5) * 3.3);
+      float wFib = wFbm(vec2(wO.x * 2.4, wO.y * 62.0));
+      float wPore = smoothstep(0.66, 0.8, wNoise(vec2(wO.x * 6.0, wO.y * 150.0)));
+      vec3 wCol = mix(vec3(0.090, 0.043, 0.021), vec3(0.265, 0.140, 0.070), clamp(0.18 + 0.42 * wRing + 0.55 * (wFib - 0.35), 0.0, 1.0));
+      wCol *= 0.86 + 0.28 * wHash(vec2(wRow, 3.0));
+      wCol *= 1.0 - 0.45 * wPore;
+      float wSeam = min(wIn, 1.0 - wIn) * 145.0;
+      wCol *= mix(0.25, 1.0, smoothstep(0.1, 0.7, wSeam));
+      // soft contact shading where things rest on the wood
+      float wAo = 1.0 - 0.72 * uRest * exp(-max(wBox(wQ, vec2(35.0, 74.0), 12.0), 0.0) / 4.5);
+      wAo *= 1.0 - 0.3 * uRest * exp(-max(wBox(wQ - vec2(4.0, 1.0), vec2(35.0, 74.0), 12.0), 0.0) / 16.0);
+      wAo *= 1.0 - 0.7 * exp(-max(length(vWP.xz - vec2(${gl1(cupAt[0])}, ${gl1(cupAt[1])})) - 27.0, 0.0) / 9.0);
+      vec2 wB = vWP.xz - vec2(${gl1(bookAt[0])}, ${gl1(bookAt[1])});
+      wB = vec2(wB.x * ${gl1(Math.cos(bookTurn))} - wB.y * ${gl1(Math.sin(bookTurn))}, wB.x * ${gl1(Math.sin(bookTurn))} + wB.y * ${gl1(Math.cos(bookTurn))});
+      wAo *= 1.0 - 0.7 * exp(-max(wBox(wB, vec2(65.0, 95.0), 6.0), 0.0) / 5.0);
+      wCol *= wAo;
+      // the light pools around the phone
+      wCol *= mix(1.0, 0.3, smoothstep(110.0, 420.0, length(wQ - vec2(-25.0, -10.0))));
+      diffuseColor.rgb = wCol;`,
+    rough: `roughnessFactor = clamp(0.36 + 0.24 * wFib + 0.2 * wPore, 0.2, 0.9);`
+  });
+  const desk = put(world, new THREE.PlaneGeometry(2600, 2600), wood, 0, DESK_Y, 0, false);
+  desk.rotation.x = -Math.PI / 2;
+
+  // cup of coffee
+  const cup = new THREE.Group();
+  cup.position.set(cupAt[0], DESK_Y, cupAt[1]);
+  cup.rotation.y = -12 * RAD;
+  const profile = [[0.01, 1.2], [23, 1.2], [24, 0], [27, 0], [28.5, 1.5], [33, 14], [37, 36], [39.2, 62], [39.6, 69], [39.0, 70.4], [37.8, 70.2], [37.2, 68.5], [36.6, 60], [34.4, 36], [30, 14], [24, 6], [0.01, 5]]
+    .map(p => new THREE.Vector2(p[0], p[1]));
+  const ceramic = std(0.6, 0.565, 0.52, 0, 0.42, { side: THREE.DoubleSide });
+  put(cup, new THREE.LatheGeometry(profile, 112), ceramic, 0, 0, 0);
+  put(cup, new THREE.CircleGeometry(36.6, 96).rotateX(-Math.PI / 2), std(0.028, 0.011, 0.005, 0, 0.1), 0, 59, 0, false);
+  const handle = put(cup, new THREE.TorusGeometry(17, 4.2, 18, 56, Math.PI), ceramic, 36, 37, 0);
+  handle.rotation.z = -Math.PI / 2;
+  world.add(cup);
+
+  // notebook and pen
+  const book = new THREE.Group();
+  book.position.set(bookAt[0], DESK_Y, bookAt[1]);
+  book.rotation.y = bookTurn;
+  const cover = std(0.024, 0.036, 0.038, 0, 0.62);
+  put(book, slab(130, 190, 1.8, 6, 0.6), cover, 0, 0, 0);
+  put(book, slab(126, 186, 10.6, 4, 0.2), std(0.62, 0.56, 0.46, 0, 0.8), -1, 1.7, 0);
+  put(book, slab(130, 190, 1.8, 6, 0.6), cover, 0, 12.2, 0);
+  put(book, new THREE.BoxGeometry(5, 0.5, 190.6), std(0.3, 0.1, 0.035, 0, 0.7), 50, 14.2, 0);
+  const pen = new THREE.Group();
+  const lacquer = std(0.02, 0.021, 0.024, 0.2, 0.22), brass = std(0.85, 0.6, 0.32, 1, 0.25);
+  put(pen, new THREE.CylinderGeometry(4.3, 4.3, 118, 40), lacquer, 0, 0, 0);
+  put(pen, new THREE.CylinderGeometry(4.45, 4.45, 2.4, 40), brass, 0, 12, 0);
+  put(pen, new THREE.CylinderGeometry(4.3, 1.1, 15, 40), brass, 0, -66.5, 0);
+  put(pen, new THREE.SphereGeometry(4.3, 32, 16), lacquer, 0, 59, 0);
+  put(pen, new THREE.BoxGeometry(1.8, 38, 1.2), brass, 0, 38, -5.2);
+  pen.rotation.set(Math.PI / 2, 0, 0.3);
+  pen.position.set(18, 14 + 4.4, 6);
+  book.add(pen);
+  world.add(book);
+}
+
+rig.add(levelA, levelB, levelC, levelD, phone);
+scene.add(rig, world);
+
+/* ======================= post: focus, shutter, bloom, grade ======================= */
+const target = (w, h, extra = {}) => new THREE.WebGLRenderTarget(w, h, {
+  type: THREE.HalfFloatType, format: THREE.RGBAFormat, minFilter: THREE.LinearFilter, magFilter: THREE.LinearFilter,
+  depthBuffer: false, generateMipmaps: false, ...extra
+});
+const rtScene = target(W, H, { depthBuffer: true, samples: 4, depthTexture: new THREE.DepthTexture(W, H, THREE.UnsignedIntType) });
+const rtFocus = target(W, H), rtLens = target(W, H), rtShutter = target(W, H);
+const LEVELS = 7, down = [], up = [];
+for (let i = 0; i < LEVELS; i++) {
+  const w = Math.max(1, W >> (i + 1)), h = Math.max(1, H >> (i + 1));
+  down.push(target(w, h)); up.push(target(w, h));
+}
+
+const fsGeo = new THREE.BufferGeometry();
+fsGeo.setAttribute('position', new THREE.Float32BufferAttribute([-1, -1, 0, 3, -1, 0, -1, 3, 0], 3));
+fsGeo.setAttribute('uv', new THREE.Float32BufferAttribute([0, 0, 2, 0, 0, 2], 2));
+const fsMesh = new THREE.Mesh(fsGeo);
+fsMesh.frustumCulled = false;
+const fsScene = new THREE.Scene(), fsCam = new THREE.OrthographicCamera(-1, 1, 1, -1, 0, 1);
+fsScene.add(fsMesh);
+const pass = (uniforms, fragmentShader) => new THREE.ShaderMaterial({
+  uniforms, depthTest: false, depthWrite: false,
+  vertexShader: 'varying vec2 vUv; void main() { vUv = uv; gl_Position = vec4(position.xy, 0.0, 1.0); }',
+  fragmentShader: 'varying vec2 vUv;\n' + fragmentShader
+});
+function run(mat, out) { fsMesh.material = mat; renderer.setRenderTarget(out); renderer.render(fsScene, fsCam); }
+
+// signed blur radius in pixels goes in alpha: negative in front of focus, positive behind
+const mFocus = pass({
+  tColor: { value: rtScene.texture }, tDepth: { value: rtScene.depthTexture },
+  uNear: { value: 0 }, uFar: { value: 1 }, uFocus: { value: 1 }, uStrength: { value: 0 }, uDead: { value: 0 }, uMaxR: { value: 1 }
+}, `
+  uniform sampler2D tColor; uniform highp sampler2D tDepth;
+  uniform float uNear, uFar, uFocus, uStrength, uDead, uMaxR;
+  void main() {
+    float z = uNear * uFar / (uFar - (uFar - uNear) * texture2D(tDepth, vUv).r);
+    float c = (z - uFocus) / z;
+    c = sign(c) * max(abs(c) - uDead, 0.0) * uStrength;
+    vec3 col = max(texture2D(tColor, vUv).rgb, vec3(0.0));
+    gl_FragColor = vec4(min(col, vec3(24.0)), clamp(c, -uMaxR, uMaxR));
+  }`);
+
+const mLens = pass({ tC: { value: rtFocus.texture }, uPx: { value: new THREE.Vector2(1 / W, 1 / H) }, uMaxR: { value: 1 } }, `
+  uniform sampler2D tC; uniform vec2 uPx; uniform float uMaxR;
+  void main() {
+    vec4 c = texture2D(tC, vUv);
+    float cs = abs(c.a), tot = 1.0;
+    vec3 col = c.rgb;
+    for (int i = 1; i < 140; i++) {
+      float fi = float(i), r = uMaxR * sqrt(fi / 140.0), a = fi * 2.39996323;
+      vec4 s = texture2D(tC, vUv + vec2(cos(a), sin(a)) * r * uPx);
+      float ss = abs(s.a);
+      if (s.a > c.a) ss = min(ss, cs * 2.0);
+      col += mix(col / tot, s.rgb, smoothstep(r - 1.0, r + 1.0, ss));
+      tot += 1.0;
+    }
+    gl_FragColor = vec4(col / tot, 1.0);
+  }`);
+
+// true camera motion blur: each pixel is traced back to where it was a shutter ago
+const mShutter = pass({
+  tC: { value: rtLens.texture }, tDepth: { value: rtScene.depthTexture }, uNear: { value: 0 }, uFar: { value: 1 },
+  uTan: { value: 1 }, uTanPrev: { value: 1 }, uBack: { value: new THREE.Matrix4() }
+}, `
+  uniform sampler2D tC; uniform highp sampler2D tDepth; uniform mat4 uBack;
+  uniform float uNear, uFar, uTan, uTanPrev;
+  const float A = ${gl1(ASPECT)};
+  void main() {
+    float z = uNear * uFar / (uFar - (uFar - uNear) * texture2D(tDepth, vUv).r);
+    vec2 n = vUv * 2.0 - 1.0;
+    vec4 q = uBack * vec4(n.x * A * uTan * z, n.y * uTan * z, -z, 1.0);
+    vec2 v = vec2(0.0);
+    if (q.z < 0.0) v = (n - q.xy / (-q.z * uTanPrev * vec2(A, 1.0))) * 0.5;
+    float len = length(v * vec2(A, 1.0));
+    v *= min(1.0, 0.045 / max(len, 1e-6));
+    float j = fract(52.9829189 * fract(dot(gl_FragCoord.xy, vec2(0.06711056, 0.00583715)))) - 0.5;
+    vec3 col = vec3(0.0);
+    for (int i = 0; i < 14; i++) col += texture2D(tC, vUv + v * ((float(i) + 0.5 + j) / 14.0 - 0.5)).rgb;
+    gl_FragColor = vec4(col / 14.0, 1.0);
+  }`);
+
+const mDown = pass({ tC: { value: null }, uPx: { value: new THREE.Vector2() }, uFirst: { value: 0 } }, `
+  uniform sampler2D tC; uniform vec2 uPx; uniform float uFirst;
+  vec4 tap(vec2 o, float w) {
+    vec3 c = texture2D(tC, vUv + o * uPx).rgb;
+    w *= mix(1.0, 1.0 / (1.0 + max(c.r, max(c.g, c.b))), uFirst);
+    return vec4(c * w, w);
+  }
+  void main() {
+    vec4 s = tap(vec2(0.0), 4.0) + tap(vec2(-1.0, -1.0), 1.0) + tap(vec2(1.0, -1.0), 1.0) + tap(vec2(-1.0, 1.0), 1.0) + tap(vec2(1.0, 1.0), 1.0);
+    gl_FragColor = vec4(s.rgb / s.a, 1.0);
+  }`);
+
+const mUp = pass({ tC: { value: null }, tBase: { value: null }, uPx: { value: new THREE.Vector2() } }, `
+  uniform sampler2D tC, tBase; uniform vec2 uPx;
+  void main() {
+    vec3 s = texture2D(tC, vUv + vec2(-1.0, 0.0) * uPx).rgb + texture2D(tC, vUv + vec2(1.0, 0.0) * uPx).rgb
+           + texture2D(tC, vUv + vec2(0.0, -1.0) * uPx).rgb + texture2D(tC, vUv + vec2(0.0, 1.0) * uPx).rgb;
+    s += 2.0 * (texture2D(tC, vUv + vec2(-0.5, 0.5) * uPx).rgb + texture2D(tC, vUv + vec2(0.5, 0.5) * uPx).rgb
+              + texture2D(tC, vUv + vec2(-0.5, -0.5) * uPx).rgb + texture2D(tC, vUv + vec2(0.5, -0.5) * uPx).rgb);
+    gl_FragColor = vec4(mix(texture2D(tBase, vUv).rgb, s / 12.0, 0.62), 1.0);
+  }`);
+
+const mFinal = pass({
+  tC: { value: rtShutter.texture }, tBloom: { value: up[0].texture }, tTiny: { value: down[LEVELS - 1].texture },
+  uKey: { value: 0.15 }, uBloom: { value: 0.12 }, uFrame: { value: 0 }
+}, `
+  uniform sampler2D tC, tBloom, tTiny; uniform float uKey, uBloom, uFrame;
+  const mat3 ACES_IN = mat3(vec3(0.59719, 0.07600, 0.02840), vec3(0.35458, 0.90834, 0.13383), vec3(0.04823, 0.01566, 0.83777));
+  const mat3 ACES_OUT = mat3(vec3(1.60475, -0.10208, -0.00327), vec3(-0.53108, 1.10813, -0.07276), vec3(-0.07367, -0.00605, 1.07602));
+  float grey(vec3 c) { return dot(c, vec3(0.2126, 0.7152, 0.0722)); }
+  float grain(vec2 p) { vec3 q = fract(vec3(p.xyx) * 0.1031); q += dot(q, q.yzx + 33.33); return fract((q.x + q.y) * q.z); }
+  void main() {
+    // meter the frame, so every scale of the journey lands at its intended brightness
+    float L = 0.0;
+    for (int i = 0; i < 5; i++) for (int j = 0; j < 3; j++)
+      L += log(1e-4 + grey(texture2D(tTiny, vec2((float(i) + 0.5) / 5.0, (float(j) + 0.5) / 3.0)).rgb));
+    float exposure = clamp(pow(uKey / exp(L / 15.0), 0.7), 0.35, 4.0);
+
+    vec2 c = vUv - 0.5;
+    vec2 ca = c * dot(c, c) * 0.0035;
+    vec3 col = vec3(texture2D(tC, vUv + ca).r, texture2D(tC, vUv).g, texture2D(tC, vUv - ca).b);
+    vec3 b = texture2D(tBloom, vUv).rgb;
+    col = mix(col, b, uBloom) + b * uBloom * 0.35;
+    col *= exposure * (1.0 - 0.95 * smoothstep(0.12, 0.95, dot(c * vec2(1.25, 1.1), c * vec2(1.25, 1.1)) * 2.0));
+
+    col = ACES_IN * (col / 0.6);
+    col = (col * (col + 0.0245786) - 0.000090537) / (col * (0.983729 * col + 0.4329510) + 0.238081);
+    col = clamp(ACES_OUT * col, 0.0, 1.0);
+    col = clamp(mix(vec3(grey(col)), col, 1.08), 0.0, 1.0);
+    col = mix(col * 12.92, 1.055 * pow(max(col, vec3(1e-5)), vec3(1.0 / 2.4)) - 0.055, step(vec3(0.0031308), col));
+
+    float n = grain(gl_FragCoord.xy + vec2(mod(uFrame, 61.0) * 17.0, mod(uFrame, 53.0) * 29.0)) - 0.5;
+    col += n * (0.022 * (1.0 - 0.6 * grey(col)) + 1.0 / 255.0);
+    gl_FragColor = vec4(clamp(col, 0.0, 1.0), 1.0);
+  }`);
+
+/* ======================= one frame ======================= */
+const cool = rgb(0.62, 0.76, 1.0), warm = rgb(1.0, 0.86, 0.69);
+const SHUTTER = 1 / 90;
+
+function aim(cam, c, near, far) {
+  cam.fov = c.fov; cam.near = near; cam.far = far;
+  cam.position.copy(c.pos);
+  cam.lookAt(c.tgt);
+  cam.updateProjectionMatrix();
+  cam.updateMatrixWorld(true);
+}
+
+function renderAt(t) {
+  const c = camAt(t), p = camAt(Math.max(0, t - SHUTTER)), near = c.d * 0.02, far = c.d * 40;
+  const d = c.base;                                // the closing move in leaves lights and shadows alone
+  U.time.value = t;
+  aim(camera, c, near, far);
+  aim(cameraPrev, p, near, far);
+
+  // only draw the scales that can be seen
+  levelA.visible = d < 60;
+  levelB.visible = d < 330;
+  levelD.visible = d > 1.2;
+  phone.visible = d > 6;
+  world.visible = d > 20;
+
+  // lighting: ember glow inside, neutral on the chip, warm window light on the desk
+  key.position.copy(KEY_DIR).multiplyScalar(d * 3).add(c.tgt);
+  key.target.position.copy(c.tgt);
+  key.intensity = 0.9 + 1.8 * sm(1.5, 5, t) + 2.1 * sm(7.5, 10, t);
+  key.color.copy(cool).lerp(warm, sm(2, 9, t));
+  const reach = d * mix(2.0, 0.85, sm(1, 8, t)), sc = key.shadow.camera;
+  sc.left = -reach; sc.right = reach; sc.top = reach; sc.bottom = -reach;
+  sc.near = d * 0.2; sc.far = d * 7;
+  sc.updateProjectionMatrix();
+  key.shadow.normalBias = reach * 0.0018;
+  const back = azimuth(t) * RAD + Math.PI + 0.6;
+  ember.position.set(Math.sin(back) * 0.88, 0.47, Math.cos(back) * 0.88).multiplyScalar(d * 3).add(c.tgt);
+  ember.target.position.copy(c.tgt);
+  ember.intensity = 3.2 * (1 - sm(2.2, 6.2, t));
+  scene.environmentIntensity = 0.6 + 0.5 * sm(2, 5, t) - 0.5 * sm(8.2, 10.4, t);
+  scene.fog.density = 0.16 / d * (1 - sm(1.5, 4.5, t));
+
+  glowA.userData.gain.value = 5 * (1 - sm(28, 58, d));
+  glowB.userData.gain.value = 3.4 * (1 - sm(180, 320, d));
+  glowC.userData.gain.value = 2.6 * sm(3.2, 5, t);
+  glowD.userData.gain.value = 3.0 * sm(5.6, 7.2, t);
+
+  posePhone(t);
+
+  // the display wakes once the phone has landed screen up
+  uScreen.uOn.value = mix(-14, 158, sm5(10.45, 11.5, t));
+  uScreen.uEdge.value = sm(10.45, 10.6, t) * (1 - sm(11.15, 11.5, t));
+  uScreen.uGlass.value = sm(7.0, 8.8, t);
+
+  renderer.setRenderTarget(rtScene);
+  renderer.clear();
+  renderer.render(scene, camera);
+
+  const maxR = mix(26, 10, sm(4, 9.5, t));
+  let u = mFocus.uniforms;
+  u.uNear.value = near; u.uFar.value = far; u.uFocus.value = c.d; u.uStrength.value = 62;
+  // closer in, the phone spans more of the focus range: widen it so the app stays sharp end to end
+  u.uDead.value = mix(0.05, 0.13, sm(5, 9.5, t)) + 0.08 * c.push; u.uMaxR.value = maxR;
+  run(mFocus, rtFocus);
+  mLens.uniforms.uMaxR.value = maxR;
+  run(mLens, rtLens);
+
+  u = mShutter.uniforms;
+  u.uNear.value = near; u.uFar.value = far; u.uTan.value = c.tanH; u.uTanPrev.value = p.tanH;
+  u.uBack.value.multiplyMatrices(cameraPrev.matrixWorldInverse, camera.matrixWorld);
+  run(mShutter, rtShutter);
+
+  let src = rtShutter;
+  for (let i = 0; i < LEVELS; i++) {
+    mDown.uniforms.tC.value = src.texture;
+    mDown.uniforms.uPx.value.set(1 / src.width, 1 / src.height);
+    mDown.uniforms.uFirst.value = i === 0 ? 1 : 0;
+    run(mDown, down[i]);
+    src = down[i];
+  }
+  src = down[LEVELS - 1];
+  for (let i = LEVELS - 2; i >= 0; i--) {
+    mUp.uniforms.tC.value = src.texture;
+    mUp.uniforms.tBase.value = down[i].texture;
+    mUp.uniforms.uPx.value.set(1 / src.width, 1 / src.height);
+    run(mUp, up[i]);
+    src = up[i];
+  }
+
+  u = mFinal.uniforms;
+  u.uKey.value = 0.095 + 0.055 * sm(2.5, 5.5, t) + 0.03 * sm(8.5, 10.5, t);
+  u.uBloom.value = mix(0.2, 0.1, sm(3, 9, t));
+  u.uFrame.value = Math.round(t * 60);
+  run(mFinal, null);
+}
+
+/* ======================= playback ======================= */
+let raf = 0, start = null, manual = false;
+function play(now) {
+  if (manual) return;
+  if (start === null) start = now;
+  renderAt(((now - start) / 1000) % DUR);
+  raf = requestAnimationFrame(play);
+}
+
+// Draws the exact frame for a moment in the film, and stops live playback.
+window.seek = seconds => {
+  manual = true;
+  cancelAnimationFrame(raf);
+  renderAt(clamp(Number(seconds) || 0, 0, DUR));
+};
+
+// Draw every scale once up front so no shader compiles mid-film.
+renderAt(DUR);
+renderAt(6.8);
+renderAt(0);
+raf = requestAnimationFrame(play);
+</script>
+</body>
+</html>

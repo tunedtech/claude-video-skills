@@ -1,0 +1,34 @@
+<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>One More Tire • Motion test</title>
+<style>
+*{box-sizing:border-box}body{margin:0;background:radial-gradient(ellipse at 26% 0,#162849,transparent 76%),#080b13;color:#f7f9ff;font:18px system-ui}
+main{min-height:100vh;display:flex;align-items:center;justify-content:center;gap:6vw;padding:3vh}
+canvas{width:min(51vh,43vw);box-shadow:0 22px 65px #02081296;border-radius:16px}
+section{width:min(41vw,485px)}h1{font-size:clamp(42px,4.8vw,74px);letter-spacing:-.065em;line-height:1.02;margin:22px 0}
+small{color:#acd6fc;letter-spacing:.14em;font-weight:650;font-size:14px}span{font-variant-numeric:tabular-nums;color:#bed3e8}button{background:#1b273d;border:1px solid #384a64;color:white;border-radius:12px;padding:.74em .96em;font:bold 16px system-ui;cursor:pointer}
+button:hover,button.active{background:#b7dfff;color:#0c1929}input{width:100%;accent-color:#9bdaff;margin:20px 0}.row{display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap}p{margin:25px 0 10px;font-weight:600}footer{margin-top:26px;font-size:15px;line-height:1.45;color:#a4b1c7}
+@media(max-width:700px){main{flex-direction:column;gap:18px}canvas{width:min(65vw,37vh)}section{width:92vw}h1{font-size:33px;margin:10px 0}}
+</style>
+<main><canvas width="1080" height="1920" aria-label="Two runners competing under stadium lights"></canvas>
+<section><small>STICKMAN RACE &nbsp; / &nbsp; PREVIEW</small><h1>One More Tire</h1>
+<div class="row"><button id="play">Play</button><span id="clock"></span></div>
+<input type="range" id="bar" min="0" max="19.999" step=".001" value="0" aria-label="Playhead">
+<div class="row"><button data-time="0">Race</button><button data-time="4.97">Clip</button><button data-time="8.93">Plant</button><button data-time="12">Rematch</button></div>
+<p>Delay after foot plant</p><div class="row"><button data-lag="0">None</button><button data-lag=".25">0.25 s</button><button id="test">Replay pull</button></div>
+<footer>Silent preview. Use ← and → to step by one frame. Delay changes here are temporary. To keep a change, set lag in race.js and render the MP4 with sound.</footer></section></main>
+<script src="race.js"></script><script>
+const c=document.querySelector("canvas").getContext("2d"),$=s=>document.getElementById(s);
+let time=0,run=false,start=0,finish=20;
+function show(v){time=Math.max(0,Math.min(v,19.999));race(c,time);$('clock').textContent=time.toFixed(2)+' s   /   20.00 s';$('bar').value=time}
+function pause(){run=false;$('play').textContent='Play'}
+function go(v,end=20){finish=end;start=performance.now()-v*1000;run=true;$('play').textContent='Pause'}
+function draw(now){if(run){let t=(now-start)/1000;show(Math.min(finish,t));if(t>=finish)pause()}requestAnimationFrame(draw)}
+$('play').onclick=()=>run?pause():go(time>19.98?0:time);
+$('bar').oninput=e=>{pause();show(+e.target.value)};
+for(let b of document.querySelectorAll('[data-time]'))b.onclick=()=>{pause();show(+b.dataset.time)};
+function sync(){for(let b of document.querySelectorAll('[data-lag]'))b.classList.toggle('active',cast.lag===+b.dataset.lag)}
+for(let b of document.querySelectorAll('[data-lag]'))b.onclick=()=>{cast.lag=+b.dataset.lag;sync();show(time)};
+$('test').onclick=()=>go(8.27,10.9);
+document.addEventListener('keydown',e=>{if(['ArrowLeft','ArrowRight'].includes(e.code)){e.preventDefault();pause();show(time+(e.code==='ArrowLeft'?-1:1)/30)}});
+sync();show(0);requestAnimationFrame(draw);
+</script></html>

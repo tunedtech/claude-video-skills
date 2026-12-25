@@ -1,0 +1,396 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Everybody wants the view. Nobody wants the climb.</title>
+<style>
+  @font-face { font-family: Inter; font-weight: 800; src: url(fonts/inter-800.woff2) format('woff2'); }
+  html, body { margin: 0; height: 100%; background: #12343b; overflow: hidden; }
+  #stage { position: absolute; left: 0; top: 0; width: 1920px; height: 1080px; transform-origin: 0 0; overflow: hidden;
+    background: linear-gradient(#86c3d0 0%, #a9d8de 45%, #d3ebea 100%); }
+  #stage canvas { position: absolute; inset: 0; width: 1920px; height: 1080px; display: block; }
+  #grain { position: absolute; inset: 0; opacity: .05; mix-blend-mode: overlay; pointer-events: none; }
+</style>
+</head>
+<body>
+<div id="stage"><canvas id="gl" width="1920" height="1080"></canvas><div id="grain"></div></div>
+<script type="module">
+import * as THREE from './three.module.js';
+
+/* ───────── small tools ───────── */
+const SECONDS = 8;
+const clamp = (x, a = 0, b = 1) => Math.min(b, Math.max(a, x));
+const mix = (a, b, k) => a + (b - a) * k;
+const prog = (t, a, b) => clamp((t - a) / (b - a));
+const outCubic = k => 1 - (1 - k) ** 3;
+const outQuint = k => 1 - (1 - k) ** 5;
+const inOut = k => k < .5 ? 4 * k ** 3 : 1 - (-2 * k + 2) ** 3 / 2;
+const inOutSine = k => (1 - Math.cos(Math.PI * k)) / 2;
+// fast in, a hair past the mark, then settled
+const heavy = k => k >= 1 ? 1 : 1 - Math.exp(-7.5 * k) * Math.cos(6.2 * k) * (1 - k);
+const hash = (a, b = 0, c = 0) => { const s = Math.sin(a * 127.1 + b * 311.7 + c * 74.7) * 43758.5453; return s - Math.floor(s); };
+
+const INK = '#12343b', ROCK = '#23525d', SNOW = '#e9f4f4', WHITE = '#ffffff', ACCENT = '#ff5317';
+
+/* ───────── the world, in units of roughly 100px in the last frame ───────── */
+const TERRACE = 7.3, TIER = 8.36, GROUND = 0.9;
+const T_EDGE = 2.62, T_LAND = 3.42;           // the one who gets squeezed off
+const T_NOBODY = T_LAND + 0.05, T_WANTS = T_LAND + 0.24;
+const T_STEP = [4.36, 4.55, 4.76, 4.99, 5.24]; // each step comes a little slower than the last
+const HOPS = [6.55, 7.12];                     // the first two steps up
+
+const renderer = new THREE.WebGLRenderer({ canvas: document.getElementById('gl'), antialias: true, alpha: true, preserveDrawingBuffer: true });
+renderer.setPixelRatio(1);
+renderer.setSize(1920, 1080, false);
+renderer.setClearColor(0, 0);
+renderer.shadowMap.enabled = true;
+renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+const scene = new THREE.Scene();
+const FOV = 26, camera = new THREE.PerspectiveCamera(FOV, 16 / 9, .5, 200);
+
+scene.add(new THREE.HemisphereLight('#e4f6fa', '#3a6a75', 1.55));
+const key = new THREE.DirectionalLight('#fff1dc', 2.7);
+key.castShadow = true;
+key.shadow.mapSize.set(4096, 4096);
+Object.assign(key.shadow.camera, { left: -15, right: 15, top: 12, bottom: -12, near: 1, far: 60 });
+key.shadow.bias = -.0005; key.shadow.normalBias = .025; key.shadow.radius = 3;
+scene.add(key, key.target);
+
+const mat = (color, o = {}) => new THREE.MeshStandardMaterial({ color, roughness: .85, metalness: 0, ...o });
+const rockMat = mat(ROCK, { flatShading: true }), stepMat = mat('#2f6672', { flatShading: true });
+const capMat = mat('#a9ced5', { flatShading: true });
+const snowMat = mat(SNOW, { flatShading: true }), inkMat = mat('#0a2930', { roughness: .8 }), whiteMat = mat(WHITE, { roughness: .7 });
+
+/* ───────── rock ───────── */
+function block(x0, x1, y0, y1, z0, z1, m, { cell = .7, jit = .1, seed = 1 } = {}) {
+  const w = x1 - x0, h = y1 - y0, d = z1 - z0;
+  const g = new THREE.BoxGeometry(w, h, d, Math.max(1, Math.round(w / cell)), Math.max(1, Math.round(h / cell)), Math.max(1, Math.round(d / cell)));
+  g.translate(x0 + w / 2, y0 + h / 2, z0 + d / 2);
+  const p = g.attributes.position;
+  for (let i = 0; i < p.count; i++) {
+    const x = p.getX(i), y = p.getY(i), z = p.getZ(i), a = Math.round(x * 50), b = Math.round(y * 50), c = Math.round(z * 50);
+    if (z > z0 + .01) p.setZ(i, z + (hash(a, b, c + seed) - .5) * 2 * jit);
+    if (y < y1 - .001) p.setY(i, y + (hash(a + 9, b, c + seed) - .5) * jit);
+  }
+  const ix = g.index; // turn some of the diagonals so the facets look broken, not printed
+  for (let q = 0; q < ix.count; q += 6) if (hash(q, seed, 5) > .5) { const a = ix.getX(q), b = ix.getX(q + 1), d = ix.getX(q + 2), c = ix.getX(q + 4); [a, b, c, a, c, d].forEach((v, n) => ix.setX(q + n, v)); }
+  const o = new THREE.Mesh(g, m); o.castShadow = o.receiveShadow = true;
+  return o;
+}
+{ // the face: a jittered sheet that folds back into the drop on the right
+  const NX = 60, NY = 17, pos = [], idx = [];
+  for (let j = 0; j <= NY; j++) for (let i = 0; i <= NX; i++) {
+    const v = j / NY, y = mix(-2.5, TERRACE - .02, v), edge = 9.25 + (1 - v) ** 1.4 * 2.6;
+    const inner = i < NX && i > 0 && j > 0 && j < NY, u = i / (NX - 5);
+    let x = u <= 1 ? mix(-17, edge, u) : edge + (i - (NX - 5)) * .16;
+    let z = u <= 1 ? 0 : -(i - (NX - 5)) * 1.3;
+    const slab = (hash(Math.floor(i / 3), Math.floor(j / 4 + hash(Math.floor(i / 3)) * 3)) - .5) * .55;
+    if (inner) { x += (hash(i, j, 1) - .5) * .3; z += slab + (hash(i, j, 3) - .5) * .42; }
+    pos.push(x, y + (inner ? (hash(i, j, 2) - .5) * .32 : 0), z);
+    if (i < NX && j < NY) {
+      const a = j * (NX + 1) + i, b = a + 1, c = a + NX + 1, d = c + 1;
+      hash(i, j, 7) > .5 ? idx.push(a, b, d, a, d, c) : idx.push(a, b, c, b, d, c);
+    }
+  }
+  const g = new THREE.BufferGeometry();
+  g.setAttribute('position', new THREE.Float32BufferAttribute(pos, 3)); g.setIndex(idx); g.computeVertexNormals();
+  const o = new THREE.Mesh(g, rockMat); o.castShadow = o.receiveShadow = true; scene.add(o);
+}
+scene.add(
+  block(-17, 9.3, TERRACE - .2, TERRACE, -1.7, .2, snowMat, { cell: .45, jit: .06, seed: 4 }),
+  block(-17, 9.0, TERRACE - .1, TIER - .36, -3.4, -1.74, rockMat, { cell: .5, jit: .06, seed: 5 }),
+  block(-17, 9.05, TIER - .4, TIER, -3.4, -1.6, snowMat, { cell: .4, jit: .03, seed: 6 }),
+  block(-17, 13, -3, GROUND - .22, -1, 3.0, rockMat, { cell: .8, jit: .2, seed: 7 }),
+  block(-17, 13, GROUND - .24, GROUND, -1, 3.1, snowMat, { cell: .5, jit: .08, seed: 8 }),
+);
+
+/* ───────── far away: ridges and the sun ───────── */
+function ridge(z, base, amp, color, seed, step) {
+  const s = new THREE.Shape(); s.moveTo(-90, -40);
+  for (let x = -90, i = 0; x <= 90; x += step * (.6 + hash(i, seed) * .8), i++)
+    s.lineTo(x, base + amp * ((i % 2 ? .55 : -.35) + (hash(i, seed, 2) - .5) * .9 + Math.sin(x * .07 + seed) * .4));
+  s.lineTo(90, -40);
+  const o = new THREE.Mesh(new THREE.ShapeGeometry(s), new THREE.MeshBasicMaterial({ color })); o.position.z = z; scene.add(o);
+}
+ridge(-56, 14.5, 7.5, '#b0dae0', 3, 8);
+ridge(-42, 10.6, 5.2, '#80b8c4', 8, 6);
+ridge(-28, 7.2, 3.2, '#629eab', 5, 4.4);
+const sun = new THREE.Mesh(new THREE.CircleGeometry(7.4, 96), new THREE.MeshBasicMaterial({ color: '#fffaea' }));
+const halo = new THREE.Mesh(new THREE.CircleGeometry(1, 96), new THREE.ShaderMaterial({
+  transparent: true, depthWrite: false, vertexShader: 'varying vec2 p; void main(){ p = position.xy; gl_Position = projectionMatrix*modelViewMatrix*vec4(position,1.); }',
+  fragmentShader: 'varying vec2 p; void main(){ float a = pow(max(0.,1.-length(p)),2.2)*.55; gl_FragColor = vec4(vec3(1.,.965,.86)*1., a); }' }));
+halo.scale.setScalar(26);
+sun.position.z = -80; halo.position.z = -80.5; sun.renderOrder = -2; halo.renderOrder = -3;
+scene.add(sun, halo);
+
+/* ───────── letters: traced from Inter, cut as solid shapes ───────── */
+await document.fonts.load('800 100px Inter', 'Everybody');
+const EM = 320, PAD = 40, cv = document.createElement('canvas'); cv.width = 440; cv.height = 480;
+const cx = cv.getContext('2d', { willReadFrequently: true });
+const pen = () => { cx.font = `800 ${EM}px Inter`; cx.textBaseline = 'alphabetic'; cx.fontKerning = 'normal'; };
+function simplify(pts, tol) {
+  const keep = new Uint8Array(pts.length), stack = [];
+  let far = 0, fd = 0; pts.forEach((p, i) => { const d = Math.hypot(p[0] - pts[0][0], p[1] - pts[0][1]); if (d > fd) { fd = d; far = i; } });
+  const loop = [...pts, pts[0]]; keep[0] = keep[far] = 1; stack.push([0, far], [far, pts.length]);
+  while (stack.length) {
+    const [a, b] = stack.pop(), A = loop[a], B = loop[b], L = Math.hypot(B[0] - A[0], B[1] - A[1]) || 1; let m = 0, mi = -1;
+    for (let i = a + 1; i < b; i++) { const d = Math.abs((B[0] - A[0]) * (A[1] - loop[i][1]) - (A[0] - loop[i][0]) * (B[1] - A[1])) / L; if (d > m) { m = d; mi = i; } }
+    if (m > tol) { keep[mi] = 1; stack.push([a, mi], [mi, b]); }
+  }
+  return pts.filter((_, i) => keep[i]);
+}
+function trace(ch) {
+  const W = cv.width, H = cv.height, base = 360;
+  cx.clearRect(0, 0, W, H); pen(); cx.fillStyle = '#000'; cx.fillText(ch, PAD, base);
+  const d = cx.getImageData(0, 0, W, H).data, at = (x, y) => d[(y * W + x) * 4 + 3] - 127.5, pt = new Map(), link = new Map();
+  const join = (a, b) => { (link.get(a) ?? link.set(a, []).get(a)).push(b); (link.get(b) ?? link.set(b, []).get(b)).push(a); };
+  for (let y = 0; y < H - 1; y++) for (let x = 0; x < W - 1; x++) {
+    const a = at(x, y), b = at(x + 1, y), c = at(x + 1, y + 1), e = at(x, y + 1), hit = [];
+    const edge = (p, q, id, X, Y) => { if ((p > 0) !== (q > 0)) { pt.set(id, [X(p / (p - q)), Y(p / (p - q))]); hit.push(id); } };
+    edge(a, b, 2 * (y * W + x), k => x + k, () => y);
+    edge(b, c, 2 * (y * W + x + 1) + 1, () => x + 1, k => y + k);
+    edge(e, c, 2 * ((y + 1) * W + x), k => x + k, () => y + 1);
+    edge(a, e, 2 * (y * W + x) + 1, () => x, k => y + k);
+    for (let i = 0; i + 1 < hit.length; i += 2) join(hit[i], hit[i + 1]);
+  }
+  const seen = new Set(), loops = [];
+  for (const start of link.keys()) {
+    if (seen.has(start)) continue;
+    const l = []; let cur = start;
+    while (cur !== undefined && !seen.has(cur)) { seen.add(cur); l.push(pt.get(cur)); cur = link.get(cur).find(n => !seen.has(n)); }
+    if (l.length > 12) loops.push(simplify(l, .16).map(p => new THREE.Vector2((p[0] + .5 - PAD) / EM, (base - p[1] - .5) / EM)));
+  }
+  const inside = (p, l) => { let r = false; for (let i = 0, j = l.length - 1; i < l.length; j = i++) if ((l[i].y > p.y) !== (l[j].y > p.y) && p.x < (l[j].x - l[i].x) * (p.y - l[i].y) / (l[j].y - l[i].y) + l[i].x) r = !r; return r; };
+  const outer = loops.filter(l => loops.filter(o => o !== l && inside(l[0], o)).length % 2 === 0), holes = loops.filter(l => !outer.includes(l));
+  return outer.map(o => { const s = new THREE.Shape(o); s.holes = holes.filter(h => inside(h[0], o)).map(h => new THREE.Path(h)); return s; });
+}
+function crease(g) { // smooth round the curves, keep the corners sharp
+  const p = g.attributes.position, n = [], by = new Map(), A = new THREE.Vector3(), B = new THREE.Vector3(), C = new THREE.Vector3();
+  const k = i => `${Math.round(p.getX(i) * 4e3)},${Math.round(p.getY(i) * 4e3)},${Math.round(p.getZ(i) * 4e3)}`;
+  for (let i = 0; i < p.count; i += 3) {
+    A.fromBufferAttribute(p, i); B.fromBufferAttribute(p, i + 1).sub(A); C.fromBufferAttribute(p, i + 2).sub(A);
+    const f = B.clone().cross(C), u = f.clone().normalize(); n.push({ f, u });
+    for (let j = 0; j < 3; j++) { const q = k(i + j); (by.get(q) ?? by.set(q, []).get(q)).push(i / 3); }
+  }
+  const out = new Float32Array(p.count * 3), s = new THREE.Vector3();
+  for (let i = 0; i < p.count; i++) {
+    const me = n[Math.floor(i / 3)]; s.set(0, 0, 0);
+    for (const q of by.get(k(i))) if (n[q].u.dot(me.u) > .8) s.add(n[q].f);
+    s.normalize(); out.set([s.x, s.y, s.z], i * 3);
+  }
+  g.setAttribute('normal', new THREE.BufferAttribute(out, 3)); return g;
+}
+const DEPTH = .24, glyphs = new Map();
+const glyph = ch => {
+  if (!glyphs.has(ch)) {
+    let g = new THREE.ExtrudeGeometry(trace(ch), { depth: DEPTH, curveSegments: 1, bevelEnabled: true, bevelThickness: .012, bevelSize: .012, bevelOffset: -.012, bevelSegments: 2 });
+    if (g.index) g = g.toNonIndexed();
+    glyphs.set(ch, crease(g));
+  }
+  return glyphs.get(ch);
+};
+// returns one mesh per letter, set out with the font's own kerning
+function line(text, em, x0, m, track = -.022) {
+  pen(); const out = [];
+  [...text].forEach((ch, i) => {
+    const x = (cx.measureText(text.slice(0, i + 1)).width - cx.measureText(ch).width) / EM + i * track;
+    if (ch === ' ') return;
+    const o = new THREE.Mesh(glyph(ch), m); o.scale.setScalar(em); o.position.x = x0 + x * em; o.castShadow = o.receiveShadow = true;
+    o.userData = { x: o.position.x, i, word: text.slice(0, i).split(' ').length - 1 }; out.push(o);
+  });
+  return { letters: out, width: (cx.measureText(text).width / EM + (text.length - 1) * track) * em };
+}
+const widthOf = (text, em, track = -.022) => { pen(); return (cx.measureText(text).width / EM + (text.length - 1) * track) * em; };
+const fitEm = (text, w) => w / widthOf(text, 1);
+
+// top line, standing on the summit
+const topEm = fitEm('Everybody wants the view.', 17.3), top = line('Everybody wants the view.', topEm, -8.75, inkMat);
+top.letters.forEach(o => { o.position.z = -1.42 - DEPTH * topEm; scene.add(o); });
+
+// bottom left block, pushed out of the rock
+const LX = -8.85, LW = 6.8;
+const nobEm = fitEm('Nobody', LW), wanEm = fitEm('wants the', LW), NOB_Y = 2.98;
+const nob = line('Nobody', nobEm, LX, whiteMat), wan = line('wants the', wanEm, LX, whiteMat);
+const nobG = nob.letters.map((o, i, all) => {
+  const g = new THREE.Group(), a = i ? (o.userData.x + all[i - 1].userData.x + nobEm * .56) / 2 : LX - .15, b = i < 5 ? (all[i + 1].userData.x + o.userData.x + nobEm * .56) / 2 : LX + LW + .15;
+  o.position.y = NOB_Y; o.position.z = 1.02 - DEPTH * nobEm;
+  g.add(o, block(a, b, NOB_Y - .3, NOB_Y, -1.2, .92, stepMat, { cell: .6, jit: .035, seed: 20 + i })); scene.add(g); return g;
+});
+wan.letters.forEach(o => { o.position.y = GROUND; scene.add(o); });
+
+// the climb: every letter owns a step
+const cEm = 3.05, STEP_RISE = .69, steps = [];
+{
+  let x = -1.62;
+  [...'climb'].forEach((ch, i) => {
+    glyph(ch).computeBoundingBox(); const bb = glyph(ch).boundingBox, w = (bb.max.x - bb.min.x) * cEm, padL = .46, padR = i === 4 ? 1.02 : .06;
+    const y = GROUND + .56 + i * STEP_RISE, g = new THREE.Group(), x1 = x + padL + w + padR;
+    const o = new THREE.Mesh(glyph(ch), whiteMat); o.scale.setScalar(cEm); o.castShadow = o.receiveShadow = true;
+    o.position.set(x + padL - bb.min.x * cEm, y, 1.36 - DEPTH * cEm); g.add(o);
+    if (i === 4) {
+      const p = new THREE.Mesh(glyph('.'), whiteMat); glyph('.').computeBoundingBox(); const pb = glyph('.').boundingBox;
+      p.scale.setScalar(cEm); p.castShadow = p.receiveShadow = true; p.position.set(x + padL + w + .1 - pb.min.x * cEm, y, 1.36 - DEPTH * cEm); g.add(p);
+    }
+    g.add(block(x, x1, GROUND - .3, y - .03, -1.4, 1.52, stepMat, { cell: .5, jit: .13, seed: 40 + i }),
+      block(x - .02, x1 + .02, y - .1, y, -1.4, 1.66, capMat, { cell: .4, jit: .035, seed: 60 + i }));
+    scene.add(g); steps.push({ g, x, x1, y }); x = x1 + .01;
+  });
+}
+
+/* ───────── everybody ───────── */
+const prof = [[0, 0], [.135, 0], [.15, .03], [.135, .16], [.095, .29], [.06, .325]];
+for (let a = -62; a <= 90; a += 12) prof.push([Math.max(0, .112 * Math.cos(a * Math.PI / 180)), .425 + .112 * Math.sin(a * Math.PI / 180)]);
+prof.push([0, .537]);
+const pawnG = new THREE.LatheGeometry(prof.map(p => new THREE.Vector2(...p)), 24);
+const crowd = [], HX = -1.72;
+[-.2, -.55, -.9, -1.24].forEach((z, r) => {
+  for (let i = 0; i < 62; i++) {
+    const x = -12 + (i + (r % 2) * .5) * .342 + (hash(i, r, 5) - .5) * .1;
+    if (x > 8.95 || (r === 0 && Math.abs(x - HX) < .2)) continue;
+    crowd.push({ lane: r, x, z: z + (hash(i, r, 6) - .5) * .1, s: .9 + hash(i, r, 7) * .24, n: hash(i, r, 8), m: hash(i, r, 9) });
+  }
+});
+const people = new THREE.InstancedMesh(pawnG, mat('#ffffff', { roughness: .75 }), crowd.length);
+people.castShadow = people.receiveShadow = true; people.frustumCulled = false; scene.add(people);
+const tints = ['#f4fbfa', '#d5e8e9', '#a5cad0', '#74a7b1'].map(c => new THREE.Color(c));
+crowd.forEach((p, i) => people.setColorAt(i, tints[Math.floor(p.n * 4)]));
+const hero = new THREE.Mesh(pawnG, mat(ACCENT, { roughness: .55, emissive: ACCENT, emissiveIntensity: .22 }));
+hero.castShadow = hero.receiveShadow = true; scene.add(hero);
+
+// the run in: everyone comes along the ridge from the left, front runners first
+function runner(p, t) {
+  const u = (p.x + 12) / 21, s = -1.0 + (1 - u) * .75 + (p.lane || 0) * .035 + p.n * .018, dur = 1.55, k = prog(t, s, s + dur), e = 1 - (1 - k) ** 2.2;
+  const x = p.x - 11 * (1 - e), run = 1 - prog(k, .8, 1);
+  const hop = Math.abs(Math.sin((t * 4.6 + p.m) * Math.PI)) * .2 * run;
+  return { x, hop, lean: -.28 * run, k };
+}
+
+/* ───────── flecks: kicked-up snow, and snow in the air ───────── */
+const flecks = [];
+const kick = (t0, x, y, z, n, pow, spread) => { for (let i = 0; i < n; i++) { const a = hash(i, t0, 1) * Math.PI * 2, r = .35 + hash(i, t0, 2) * .65; flecks.push({ t0: t0 + hash(i, t0, 6) * .03, x: x + (hash(i, t0, 3) - .5) * spread, y, z, vx: Math.cos(a) * r * pow, vz: Math.abs(Math.sin(a)) * r * pow * .8, vy: (.5 + hash(i, t0, 4)) * pow * .9, s: .014 + hash(i, t0, 5) ** 2 * .05, life: .55 + hash(i, t0, 7) * .4 }); } };
+kick(T_LAND, HX, GROUND + .03, 2.1, 90, 3.3, .45);
+kick(T_EDGE, HX, TERRACE, .25, 14, 1.0, .5);
+steps.forEach((s, i) => kick(T_STEP[i] + .1, (s.x + s.x1) / 2, s.y, 1.45, 16, 1.4, s.x1 - s.x));
+HOPS.forEach((h, i) => kick(h + .34, steps[i].x + .22, steps[i].y, 1.3, 7, .7, .15));
+const AIR = 80, fleckMesh = new THREE.InstancedMesh(new THREE.SphereGeometry(1, 14, 10), mat('#ffffff', { emissive: '#9fc4cb', emissiveIntensity: .35 }), flecks.length + AIR);
+fleckMesh.frustumCulled = false; scene.add(fleckMesh);
+
+/* ───────── the one who falls, then starts up ───────── */
+const FALL = T_LAND - T_EDGE, V0 = 2.7, G = 2 * (TERRACE - GROUND + V0 * FALL) / FALL ** 2;
+function heroAt(t) {
+  const r = { x: HX, y: TERRACE, z: -.12, sq: 1, rz: 0, rx: 0 };
+  if (t < 2.2) { const q = runner({ x: HX, n: .5, m: .3 }, t); r.x = q.x; r.y += q.hop; r.rz = q.lean; return r; }
+  if (t < T_EDGE) { // squeezed forward, wobbles on the lip
+    const k = prog(t, 2.24, 2.5); r.z = mix(-.12, .16, outCubic(k)); r.rx = Math.sin(prog(t, 2.3, T_EDGE) * Math.PI * 3) * .16; r.sq = 1 - .16 * inOutSine(prog(t, 2.48, T_EDGE)); return r;
+  }
+  if (t < T_LAND) {
+    const a = t - T_EDGE, k = a / FALL; r.y = TERRACE + V0 * a - G * a * a / 2; r.z = mix(.16, 2.2, outCubic(Math.min(1, k * 1.25))); r.rx = k * Math.PI * 2; r.rz = Math.sin(k * Math.PI) * .5;
+    r.sq = 1 + .22 * k * k; return r;
+  }
+  r.y = GROUND; r.z = 2.2;
+  const a = t - T_LAND; r.sq = 1 - .55 * Math.exp(-7 * a) * Math.cos(17 * a);
+  // looks up at what's in front of it
+  const look = inOutSine(prog(t, 3.95, 4.3)) * (1 - inOutSine(prog(t, 6.3, 6.5)));
+  r.rx = -.2 * look; r.rz = -.12 * look;
+  HOPS.forEach((h, i) => {
+    if (t < h - .16) return;
+    const from = i ? { x: steps[i - 1].x + .22, y: steps[i - 1].y, z: 1.27 } : { x: HX, y: GROUND, z: 2.2 }, to = { x: steps[i].x + .22, y: steps[i].y, z: 1.27 };
+    const k = prog(t, h, h + .34); r.x = mix(from.x, to.x, k); r.z = mix(from.z, to.z, k) + Math.sin(k * Math.PI) * .55; r.y = mix(from.y, to.y, k) + Math.sin(k * Math.PI) * .5 * (1 - k * .25);
+    r.sq = t < h ? 1 - .22 * inOutSine(prog(t, h - .16, h)) : k < 1 ? 1 + .14 * Math.sin(k * Math.PI) : 1 - .24 * Math.exp(-9 * (t - h - .34)) * Math.cos(18 * (t - h - .34)); r.rz = -.16 * Math.sin(k * Math.PI);
+  });
+  return r;
+}
+
+/* ───────── camera: one take ───────── */
+const cam0 = { x: -6.3, y: 8.35, w: 6.6, yaw: -.42, pitch: .1, roll: .025 };
+const moves = [
+  [-.35, 1.55, { x: 0, y: 9.95, w: 18.3, yaw: 0, pitch: .03, roll: 0 }, inOutSine],
+  [2.2, 2.72, { x: HX, y: 7.75, w: 7.6, yaw: .2, pitch: .1, roll: 0 }, inOut],
+  [2.72, 3.4, { w: 6.2, yaw: .3, pitch: .06, roll: -.03 }, inOutSine],
+  [3.42, 4.05, { x: -4.7, y: 2.75, w: 11.6, yaw: -.16, pitch: .02, roll: 0 }, outCubic],
+  [4.3, 5.42, { x: 3.9, y: 4.15, w: 11.0, yaw: .26, pitch: -.13, roll: .02 }, inOutSine],
+  [5.5, 6.3, { x: .05, y: 4.98, w: 20.0, yaw: 0, pitch: 0, roll: 0 }, inOut],
+  [6.2, 8.4, { w: 19.5 }, k => k],
+];
+function camRaw(t) {
+  const c = { ...cam0 };
+  for (const [a, b, to, ease] of moves) { const k = ease(prog(t, a, b)); if (k > 0) for (const q in to) c[q] = q === 'w' ? Math.exp(mix(Math.log(c.w), Math.log(to.w), k)) : mix(c[q], to[q], k); }
+  if (t > T_EDGE && t < 3.42) c.y = mix(c.y, (t + .07 < T_LAND ? heroAt(t + .07).y : GROUND) + .6, prog(t, T_EDGE + .1, T_EDGE + .3));
+  else if (t >= 3.42) c.y += (GROUND + .6 - 7.75) * (1 - outCubic(prog(t, 3.42, 4.05)));
+  return c;
+}
+function camAt(t) { // a short average over time, so no move ever starts or stops dead
+  const N = 9, c = { x: 0, y: 0, w: 0, yaw: 0, pitch: 0, roll: 0 };
+  for (let i = 0; i < N; i++) { const s = camRaw(t - .15 * i / (N - 1)); for (const q in c) c[q] += s[q] / N; }
+  const thump = (t0, amp, f) => t > t0 ? amp * Math.exp(-9 * (t - t0)) * Math.sin(f * (t - t0)) : 0;
+  c.y -= thump(T_LAND, .28, 34); c.roll += thump(T_LAND, .012, 28);
+  T_STEP.forEach((s, i) => { c.y -= thump(s + .1, .05 + i * .008, 36); });
+  return c;
+}
+
+/* ───────── draw one moment ───────── */
+const D = new THREE.Object3D(), grain = document.getElementById('grain');
+{ const g = document.createElement('canvas'); g.width = g.height = 256; const c = g.getContext('2d'), im = c.createImageData(256, 256);
+  for (let i = 0; i < 65536; i++) { const v = hash(i % 256, i >> 8, 3) * 255; im.data.set([v, v, v, 255], i * 4); } c.putImageData(im, 0, 0); grain.style.backgroundImage = `url(${g.toDataURL()})`; }
+
+function seek(t) {
+  t = clamp(t, 0, SECONDS);
+
+  // the summit line rises in the wake of the crowd
+  for (const o of top.letters) {
+    const s = -.42 + (o.userData.x + 8.75) / 17.3 * 1.12 + o.userData.word * .05, k = prog(t, s, s + .62);
+    o.position.y = TIER - 1.95 * (1 - outQuint(k)); o.rotation.x = -.35 * (1 - outCubic(k)); o.visible = k > 0;
+  }
+  // sunrise, then a slow climb to the end
+  const rise = outCubic(prog(t, .55, 1.9)); sun.position.x = halo.position.x = 21.5; sun.position.y = halo.position.y = mix(-6, 18.6, rise) + t * .16;
+  key.position.set(-10 + t * .5, 17, 17); key.target.position.set(-1, 4, 0);
+
+  // the crowd: runs in, packs tight, heaves forward once, then keeps shuffling for a better look
+  crowd.forEach((p, i) => {
+    const q = runner(p, t), near = Math.exp(-(((p.x - HX) / 1.7) ** 2));
+    const heave = Math.sin(prog(t, 2.2, 2.75) * Math.PI) * near, still = prog(t, 1.2, 1.7);
+    const crane = Math.max(0, Math.sin(t * 5.2 + p.n * 40)) ** 6 * .11 * still * (p.m > .45 ? 1 : .2);
+    D.position.set(q.x + Math.sin(t * 2.6 + p.m * 30) * .022 * still + (p.x < HX ? 1 : -1) * heave * .09, TERRACE + q.hop + crane, p.z + heave * .13);
+    D.rotation.set(heave * .18, 0, q.lean + Math.sin(t * 2.6 + p.m * 30) * .05 * still); D.scale.set(p.s, p.s * (1 + crane * .5), p.s);
+    D.updateMatrix(); people.setMatrixAt(i, D.matrix);
+  });
+  people.instanceMatrix.needsUpdate = true;
+
+  const h = heroAt(t); hero.position.set(h.x, h.y, h.z); hero.rotation.set(h.rx, 0, h.rz);
+  hero.scale.set(1.12 / Math.sqrt(h.sq), 1.12 * h.sq, 1.12 / Math.sqrt(h.sq));
+
+  // the landing shoves the words out of the wall, nearest first
+  nobG.forEach((g, i) => { const k = prog(t, T_NOBODY + (5 - i) * .045, T_NOBODY + (5 - i) * .045 + .6); g.position.z = -2.6 * (1 - heavy(k)); g.visible = k > 0; });
+  wan.letters.forEach((o, i, all) => { const s = T_WANTS + (all.length - 1 - i) * .035, k = prog(t, s, s + .55); o.position.z = 1.0 - DEPTH * wanEm - 2.6 * (1 - heavy(k)); o.visible = k > 0; });
+  // the climb grinds out, a step at a time
+  steps.forEach((s, i) => { const k = prog(t, T_STEP[i], T_STEP[i] + .62 + i * .03); s.g.position.z = -3.4 * (1 - heavy(k)); s.g.visible = k > 0; });
+
+  flecks.forEach((f, i) => {
+    const a = t - f.t0, k = a / f.life, on = a > 0 && k < 1, dr = (1 - Math.exp(-3 * a)) / 3;
+    D.rotation.set(0, 0, 0); D.position.set(f.x + f.vx * dr * 1.6, Math.max(f.y - .02, f.y + f.vy * a - 4.2 * a * a), f.z + f.vz * dr * 1.6); D.scale.setScalar(on ? f.s * (1 - k * k) : 0); D.updateMatrix(); fleckMesh.setMatrixAt(i, D.matrix);
+  });
+  const c = camAt(t), dist = c.w / 2 / (Math.tan(FOV * Math.PI / 360) * 16 / 9);
+  for (let i = 0; i < AIR; i++) {
+    const H = 14, y = ((hash(i, 2) * H - t * (.35 + hash(i, 5) * .4)) % H + H) % H - 1;
+    D.position.set(-12 + hash(i, 1) * 25 + Math.sin(t * .8 + i) * .3 + t * .25, y, 2.2 + hash(i, 3) * 5); D.scale.setScalar(.008 + hash(i, 4) * .011); D.updateMatrix(); fleckMesh.setMatrixAt(flecks.length + i, D.matrix);
+  }
+  fleckMesh.instanceMatrix.needsUpdate = true;
+
+  camera.position.set(c.x + dist * Math.sin(c.yaw) * Math.cos(c.pitch), c.y + dist * Math.sin(c.pitch), dist * Math.cos(c.yaw) * Math.cos(c.pitch));
+  camera.up.set(Math.sin(c.roll), Math.cos(c.roll), 0); camera.lookAt(c.x, c.y, 0);
+  renderer.render(scene, camera);
+  const f = Math.floor(t * 30 + 1e-4); grain.style.backgroundPosition = `${Math.floor(hash(f, 1) * 256)}px ${Math.floor(hash(f, 2) * 256)}px`;
+}
+
+window.FILM = { width: 1920, height: 1080, seconds: SECONDS };
+window.seek = seek;
+seek(0);
+if (!location.search.includes('still')) {
+  const stage = document.getElementById('stage');
+  const fit = () => { const s = Math.min(innerWidth / 1920, innerHeight / 1080); stage.style.transform = `translate(${(innerWidth - 1920 * s) / 2}px, ${(innerHeight - 1080 * s) / 2}px) scale(${s})`; };
+  addEventListener('resize', fit); fit();
+  const t0 = performance.now(), tick = n => { seek(Math.max(0, n - t0) / 1000 % SECONDS); requestAnimationFrame(tick); }; requestAnimationFrame(tick);
+}
+</script>
+</body>
+</html>

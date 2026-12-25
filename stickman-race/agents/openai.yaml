@@ -1,0 +1,4 @@
+interface:
+  display_name: "Stickman Studio"
+  short_description: "Create a silent stickman story, then export with sound"
+  default_prompt: "Use $stickman-race to create a new split-screen Short. Start with the opening and ending and let me review them."

@@ -1,0 +1,543 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Drop off a mop. Pick up a dog.</title>
+<style>
+@font-face{font-family:Inter;font-weight:800;src:url(fonts/inter-800.woff2) format('woff2')}
+html,body{margin:0;height:100%;background:#0f1c33;overflow:hidden}
+#film{position:absolute;left:0;top:0;width:1920px;height:1080px;overflow:hidden;transform-origin:0 0;background:#7cc5de}
+#film canvas{position:absolute;left:0;top:0;width:1920px;height:1080px}
+#words{position:absolute;left:0;top:0;width:1920px;height:1080px;transform-origin:0 0}
+.line{position:absolute;left:104px;white-space:pre;font:800 236px/1 Inter,sans-serif;letter-spacing:-.055em;color:#14213d}
+.line span{display:inline-block;will-change:transform}
+</style>
+</head>
+<body>
+<div id="film">
+  <canvas id="bg"></canvas>
+  <div id="words"></div>
+  <canvas id="fg"></canvas>
+  <canvas id="grain" style="opacity:.055;mix-blend-mode:overlay"></canvas>
+</div>
+<script type="module">
+window.FILM = { width: 1920, height: 1080, seconds: 8 };
+const STILL = location.search.includes('still');
+const W = 1920, H = 1080, R = STILL ? 1 : Math.min(2, Math.max(1, devicePixelRatio || 1));
+
+/* ---------- colours ---------- */
+const INK = '#14213d', RED = '#f04e30', RED_D = '#b93219', RED_L = '#ff8a6b';
+const MOP_D = [104, 92, 74], MOP_L = [216, 203, 177];       // grubby string
+const FUR_D = [214, 186, 150], FUR_L = [255, 250, 240];     // clean fur
+const TAN_D = [190, 134, 82], TAN_L = [240, 196, 144];      // ears
+
+/* ---------- helpers ---------- */
+const { sin, cos, PI, abs, exp, min, max, sqrt, atan2, sign, floor, hypot } = Math;
+const clamp = (v, a = 0, b = 1) => min(b, max(a, v));
+const lerp = (a, b, t) => a + (b - a) * t;
+const prog = (t, a, b) => clamp((t - a) / (b - a));
+const outExpo = u => u >= 1 ? 1 : 1 - 2 ** (-10 * u);
+const outCubic = u => 1 - (1 - u) ** 3;
+const inCubic = u => u * u * u;
+const inOut = u => u < .5 ? 4 * u * u * u : 1 - (-2 * u + 2) ** 3 / 2;
+const inOutSine = u => .5 - .5 * cos(PI * u);
+const hair = u => u <= 0 ? 0 : u >= 1 ? 1 : 1 - exp(-6.5 * u) * cos(8.5 * u) * (1 - u);  // tiny overshoot, then rest
+const hash = n => { const s = sin(n * 127.1 + 311.7) * 43758.5453; return s - floor(s); };
+const mix = (a, b, t) => [lerp(a[0], b[0], t), lerp(a[1], b[1], t), lerp(a[2], b[2], t)];
+const rgb = (c, a = 1) => `rgba(${c[0] | 0},${c[1] | 0},${c[2] | 0},${a})`;
+function keys(t, k) {
+  if (t <= k[0][0]) return k[0][1];
+  for (let i = 1; i < k.length; i++) if (t < k[i][0]) return lerp(k[i - 1][1], k[i][1], (k[i][2] || inOut)(prog(t, k[i - 1][0], k[i][0])));
+  return k[k.length - 1][1];
+}
+
+/* ---------- timing ---------- */
+const LAND = .5, TEXT_OUT = 1.86, PEEK = 2.3, COMB_IN = 3.02, COMB_A = 3.2, COMB_B = 4.22, SHAKE = 4.3, TUG = 4.84;
+
+/* ---------- where the animal stands: local 0,0 is the floor under it ---------- */
+const X0 = 1452, Y0 = 962, K = 1.08, TOP = -715, NECK = -362;
+
+const combLine = t => {                     // the comb's height in local units
+  if (t < COMB_A) return lerp(-1080, TOP - 25, outCubic(prog(t, COMB_IN, COMB_A)) * .999);
+  if (t < COMB_B) return lerp(TOP - 25, 0, inOutSine(prog(t, COMB_A, COMB_B)) * .72 + .28 * prog(t, COMB_A, COMB_B));
+  return 0 + 420 * (.45 * prog(t, COMB_B, COMB_B + .34) + .55 * prog(t, COMB_B, COMB_B + .34) ** 2);
+};
+const passTime = [];                        // when does the comb pass a given height?
+for (let y = TOP - 25, t = COMB_A; y <= 0; y++) { while (combLine(t) < y && t < COMB_B) t += .001; passTime.push(t); }
+const passes = y => passTime[clamp(floor(y - (TOP - 25)), 0, passTime.length - 1)];
+
+/* ---------- build the dog out of tufts ---------- */
+const N = 11;
+const tufts = [];
+let seed = 1;
+const rnd = () => hash(seed++);
+function tuft(part, x, y, ang, len, w, lum, tone, order) {
+  tufts.push({ part, x, y, ang: ang + (rnd() - .5) * .35, len: len * (.86 + rnd() * .3), w: w * (.88 + rnd() * .24), curl: (rnd() - .5) * .55, lum: clamp(lum + (rnd() - .5) * .07), tone, order });
+}
+function blob(part, cx, cy, rx, ry, gap0, len, w, { down = .4, tone = 0, base = .74, edge = true, byY = false, light = null } = {}) {
+  const gap = gap0 * .78, [lx, ly, lrx, lry] = light || [cx, cy, rx, ry];
+  const put = (x, y, back = .5) => {
+    const nx = (x - cx) / rx, ny = (y - cy) / ry, r = hypot(nx, ny);
+    const dx = nx * (1 - down), dy = ny * (1 - down) + down, a = atan2(dy, dx), l = len * (.78 + .22 * r);
+    const mx = (x - lx) / lrx, my = (y - ly) / lry, lum = base + .06 - .3 * my - .22 * mx - .16 * (mx * mx + my * my);
+    tuft(part, x - cos(a) * l * back, y - sin(a) * l * back, a, l, w * 1.06, lum, tone, byY ? -y : -r);
+  };
+  for (let y = cy - ry; y <= cy + ry; y += gap * .86) for (let x = cx - rx; x <= cx + rx; x += gap) {
+    const jx = x + (rnd() - .5) * gap * .8, jy = y + (rnd() - .5) * gap * .7;
+    if (hypot((jx - cx) / rx, (jy - cy) / ry) < .84) put(jx, jy);
+  }
+  if (edge) { const n = Math.round(PI * (rx + ry) / (gap * .72)); for (let i = 0; i < n; i++) { const a = i / n * 2 * PI + rnd() * .04; put(cx + cos(a) * rx * .88, cy + sin(a) * ry * .88, .12); } }
+}
+const PARTS = ['tail', 'haunchL', 'haunchR', 'hindL', 'hindR', 'body', 'legL', 'legR', 'pawL', 'pawR', 'head', 'earL', 'earR', 'top', 'muzzle'];
+for (let i = 0; i < 12; i++) { const u = i / 11, x = lerp(150, 252, u), y = -96 - 150 * u ** 1.3; tuft('tail', x, y, -1 + (rnd() - .5) * 1.6, 34, 30, .62, 0, u); }
+blob('tail', 268, -312, 70, 76, 38, 34, 38, { down: .05, base: .74 });
+blob('haunchL', -150, -98, 88, 96, 40, 36, 38, { down: .5, base: .64 });
+blob('haunchR', 150, -98, 88, 96, 40, 36, 38, { down: .5, base: .56 });
+blob('hindL', -188, -26, 62, 30, 34, 22, 32, { down: .35, base: .72 });
+blob('hindR', 188, -26, 62, 30, 34, 22, 32, { down: .35, base: .62 });
+blob('body', 0, -232, 148, 178, 42, 44, 42, { down: .72, base: .66, byY: true });
+blob('legL', -62, -128, 52, 118, 38, 34, 36, { down: .8, base: .78, byY: true });
+blob('legR', 62, -128, 52, 118, 38, 34, 36, { down: .8, base: .72, byY: true });
+blob('pawL', -66, -28, 62, 33, 34, 22, 32, { down: .3, base: .86 });
+blob('pawR', 66, -28, 62, 33, 34, 22, 32, { down: .3, base: .8 });
+blob('head', 0, -528, 186, 164, 40, 42, 42, { down: .05, base: .76 });
+blob('earL', -192, -506, 56, 122, 36, 40, 38, { down: .6, tone: 1, base: .72, byY: true });
+blob('earR', 192, -506, 56, 122, 36, 40, 38, { down: .6, tone: 1, base: .6, byY: true });
+blob('top', 0, -664, 92, 52, 36, 36, 38, { down: -.25, base: .77, light: [0, -548, 186, 190] });
+blob('muzzle', 0, -462, 88, 56, 32, 30, 34, { down: .35, base: .92 });
+
+/* every tuft starts life as one string of the mop, plus some spare strings that get combed out */
+const strings = tufts.map((f, i) => ({ f, i }));
+for (let i = 0; i < 190; i++) strings.push({ f: null, i: 5000 + i, spare: true, rx: (hash(i * 3.3) - .5) * 520 });
+const ranked = [...strings].sort((a, b) => (a.f ? a.f.x : a.rx) - (b.f ? b.f.x : b.rx));
+ranked.forEach((s, r) => {
+  const u = (r + .5) / ranked.length * 2 - 1;
+  s.a = clamp(sin(u * PI / 2) * .55 + u * .45 + (hash(s.i * 1.7) - .5) * .12, -1, 1);
+  s.z = hash(s.i * 2.9 + 7);                // 0 back, 1 front
+  s.w = 15 + hash(s.i * 5.1) * 7;
+  s.wave = hash(s.i * 7.7) * 6.28; s.amp = 7 + hash(s.i * 3.1) * 12;
+  s.endY = -2 + s.z * 16 - hash(s.i * 9.1) * 34 - (hash(s.i * 4.4) < .16 ? 70 : 0);
+  s.lum = clamp(.22 + .5 * s.z - .16 * s.a + (hash(s.i * 6.3) - .5) * .34 - .12 * s.a * s.a);
+  s.out = .84 + .2 * hash(s.i * 8.3) + .06 * s.z;
+  s.t0 = s.f ? passes(s.f.y) + hash(s.i) * .05 : 99;
+});
+const mopOrder = [...strings].sort((a, b) => a.z - b.z);
+const byPart = Object.fromEntries(PARTS.map(p => [p, strings.filter(s => s.f && s.f.part === p).sort((a, b) => a.f.order - b.f.order)]));
+
+/* ---------- what everything is doing at time t ---------- */
+function pose(t) {
+  const P = { t }, tau = t - LAND, hit = max(0, tau);
+  const u = clamp(t / LAND);
+  P.lift = t < LAND ? -300 * (1 - (.4 * u + .6 * u * u)) : 0;
+  P.fall = t < LAND ? lerp(.62, 1, u) : exp(-13 * hit);
+  P.dip = 165 * exp(-6.2 * hit) * sin(14 * hit) * (tau > 0);
+  const sh = prog(t, 1.46, 1.54) * (1 - prog(t, 1.72, 1.86)), sh2 = prog(t, 2.2, 2.3) * (1 - prog(t, 2.42, 2.52));
+  P.shiver = sin(t * 62) * (sh * 13 + sh2 * 8);
+  P.lean = .055 * exp(-2.6 * hit) * sin(8.5 * hit) * (tau > 0) + .006 * sin(t * 2.1) + P.shiver * .0012;
+  P.sway = q => 40 * exp(-2.3 * max(0, q - LAND)) * sin(9 * max(0, q - LAND)) + 7 * sin(q * 2.4) + sin(q * 62) * (prog(q, 1.46, 1.54) * (1 - prog(q, 1.72, 1.86)) * 16);
+  P.part = hair(prog(t, PEEK, PEEK + .55)) * (1 - 0);
+  P.comb = combLine(t);
+  P.combing = t >= COMB_A;
+  P.done = t >= COMB_B;
+  const s = t - SHAKE, env = clamp(s / .1) * (1 - prog(s, .34, .72));
+  P.shake = sin(s * 34) * env * (s > 0);
+  P.shakeLag = sin(s * 34 - .95) * env * (s > .03);
+  P.shakeLag2 = sin(s * 34 - 1.7) * env * (s > .05);
+  P.puff = 1 + .28 * env + .1 * exp(-5 * max(0, s - .6)) * sin(12 * max(0, s - .6)) * (s > .6);
+  const g = t - TUG;
+  P.tug = g > 0 ? exp(-4.2 * g) * sin(11 * g) : 0;
+  P.taut = hair(prog(t, TUG - .05, TUG + .55));
+  P.breathe = sin((t - 5) * 3.6) * prog(t, 5, 5.6);
+  P.tilt = .14 * hair(prog(t, 5.75, 6.4)) - .2 * hair(prog(t, 6.95, 7.6));
+  P.tiltLag = .14 * hair(prog(t, 5.83, 6.52)) - .2 * hair(prog(t, 7.03, 7.72));
+  P.wag = sin(t * 15.5) * .3 * prog(t, 4.85, 5.3) + P.shakeLag2 * .4;
+  P.headUp = -14 * P.taut - 16 * P.tug + P.breathe * 2.5;
+  P.headRot = P.shake * .2 + P.tilt;
+  P.earSwing = (P.shake - P.shakeLag) * .55 + (P.tilt - P.tiltLag) * 1.6 + P.tug * .16;
+  const blink = (at, d = .15) => 1 - sin(PI * prog(t, at, at + d)) ** .7;
+  P.eye = outCubic(prog(t, PEEK + .16, PEEK + .32)) * blink(PEEK + .4, .12) * blink(6.42) * blink(7.42, .13) * (1 - .92 * env);
+  const pe = passes(-556); P.eye *= 1 - .95 * prog(t, pe - .1, pe - .04) * (1 - prog(t, pe + .16, pe + .26));
+  P.lookUp = prog(t, COMB_IN - .08, COMB_IN + .06) * (1 - prog(t, 3.6, 3.8));
+  P.nose = hair(prog(t, PEEK + .2, PEEK + .62));
+  P.sniff = sin(t * 26) * prog(t, 2.8, 2.84) * (1 - prog(t, 2.98, 3.04));
+  P.tongue = hair(prog(t, 5.3, 5.75));
+  return P;
+}
+
+/* part transforms, applied to points in local space */
+function mover(part, P) {
+  const rot = (px, py, a, dx = 0, dy = 0, sx = 1, sy = 1) => { const c = cos(a), s = sin(a); return (x, y) => { const X = (x - px) * sx, Y = (y - py) * sy; return [px + X * c - Y * s + dx, py + X * s + Y * c + dy]; }; };
+  const sway = rot(0, 0, 0, 0, 0, 1 + P.breathe * .006, 1 + P.taut * .012 + P.tug * .02 + P.breathe * .006);
+  const twist = (x, y) => { const [X, Y] = sway(x, y); return [X + P.shakeLag * 13 * clamp(-y / 300) + P.wag * 7 * clamp(1 - abs(y + 130) / 200), Y]; };
+  const head = rot(0, -400, P.headRot, P.shake * 12, P.headUp);
+  switch (part) {
+    case 'tail': { const r = rot(142, -90, P.wag); return (x, y) => twist(...r(x, y)); }
+    case 'legL': case 'legR': case 'pawL': case 'pawR': case 'hindL': case 'hindR': return (x, y) => [x + P.shakeLag * 13 * clamp(-y / 300), y];
+    case 'earL': { const r = rot(-160, -616, max(-.07, P.earSwing) + .05 * P.taut); return (x, y) => head(...r(x, y)); }
+    case 'earR': { const r = rot(160, -616, min(.07, P.earSwing) - .05 * P.taut); return (x, y) => head(...r(x, y)); }
+    case 'head': case 'top': case 'muzzle': return head;
+    default: return twist;
+  }
+}
+
+/* one mop string, sampled at N points; anything above the comb is trimmed away */
+const tmp = new Float64Array(2);
+function stringAt(s, P, u, out) {
+  const a = s.a, v = 1 - u, o = s.out;
+  const x0 = a * 40, x1 = a * 205 * o, x2 = a * 262 * o, x3 = a * 300 * o;
+  const y0 = TOP + 6, y1 = TOP - 26 + 60 * abs(a) + 26 * (1 - s.z), y2 = -330, y3 = s.endY;
+  let x = v * v * v * x0 + 3 * v * v * u * x1 + 3 * v * u * u * x2 + u * u * u * x3;
+  let y = v * v * v * y0 + 3 * v * v * u * y1 + 3 * v * u * u * y2 + u * u * u * y3;
+  x += sin(u * 7 + s.wave) * s.amp * u;
+  // falling: strings trail up and out
+  const f = P.t < LAND ? P.fall : 0, aft = P.t < LAND ? 0 : P.fall;
+  x += f * a * u * (150 + 80 * s.z) + f * sin(P.t * 21 + s.wave + u * 3) * 16 * u;
+  y -= f * u * u * (330 + 130 * hash(s.i * 1.3)) * (.55 + .45 * abs(a)) + aft * u * (1 - u) * 90;
+  // landing: the head sinks and the strings splay
+  y += P.dip * v * (1 - .3 * u);
+  x *= 1 + (P.dip / 165) * .5 * sin(PI * min(1, u * .8 + .1)) ;
+  x += (aft * .6 + max(0, P.dip) / 165 * .3) * a * 90 * u * u;
+  // handle lean and trailing sway
+  x += P.lean * -y + P.sway(P.t - u * .16 - s.z * .03) * u * (.5 + .5 * v) + P.shiver * .5;
+  if (P.t >= LAND) y = min(y, 4 + s.z * 16);
+  // the parting: front strings move off the face
+  if (P.part > 0 && s.z > .3) {
+    const g = exp(-(((y + 545) / 92) ** 2)) * P.part * (abs(a) < .1 && hash(s.i * 1.9) < .34 ? .12 : 1), side = (abs(a) < .03 ? (hash(s.i) < .5 ? -1 : 1) : sign(a)), ax = abs(x);
+    if (ax < 175) x = side * lerp(ax, 124 + ax * .3, g);
+  }
+  out[0] = x; out[1] = y;
+}
+const pts = new Float64Array(N * 2), L = new Float64Array(N * 2), Rr = new Float64Array(N * 2);
+function mopPts(s, P) {
+  let u0 = 0;
+  if (P.combing) {
+    if (P.done) return false;
+    let lo = 0, hi = 1;
+    stringAt(s, P, 1, tmp); if (tmp[1] < P.comb + 4) return false;
+    for (let k = 0; k < 9; k++) { const m = (lo + hi) / 2; stringAt(s, P, m, tmp); if (tmp[1] < P.comb) lo = m; else hi = m; }
+    u0 = lo;
+  }
+  for (let k = 0; k < N; k++) { stringAt(s, P, lerp(u0, 1, k / (N - 1)), tmp); pts[k * 2] = tmp[0]; pts[k * 2 + 1] = tmp[1]; }
+  return true;
+}
+
+/* draw a string / tuft from pts: q=0 is a round cord, q=1 is a soft plump tuft */
+function lock(c, w, q, fill, under, twist) {
+  for (let k = 0; k < N; k++) {
+    const a = max(0, k - 1) * 2, b = min(N - 1, k + 1) * 2;
+    let dx = pts[b] - pts[a], dy = pts[b + 1] - pts[a + 1]; const d = hypot(dx, dy) || 1; dx /= d; dy /= d;
+    const u = k / (N - 1), cord = u > .96 ? .55 : 1, plump = 1.08 * sqrt(max(0, 1 - (2 * u - 1) ** 4));
+    const h = w * .5 * lerp(cord, plump, q);
+    L[k * 2] = pts[k * 2] - dy * h; L[k * 2 + 1] = pts[k * 2 + 1] + dx * h;
+    Rr[k * 2] = pts[k * 2] + dy * h; Rr[k * 2 + 1] = pts[k * 2 + 1] - dx * h;
+  }
+  const path = () => {
+    c.beginPath(); c.moveTo(L[0], L[1]);
+    for (let k = 1; k < N - 1; k++) c.quadraticCurveTo(L[k * 2], L[k * 2 + 1], (L[k * 2] + L[k * 2 + 2]) / 2, (L[k * 2 + 1] + L[k * 2 + 3]) / 2);
+    c.lineTo(L[N * 2 - 2], L[N * 2 - 1]);
+    const ex = pts[N * 2 - 2] * 2 - pts[N * 2 - 4], ey = pts[N * 2 - 1] * 2 - pts[N * 2 - 3], r = .35;
+    c.quadraticCurveTo(lerp(pts[N * 2 - 2], ex, r), lerp(pts[N * 2 - 1], ey, r), Rr[N * 2 - 2], Rr[N * 2 - 1]);
+    for (let k = N - 2; k > 0; k--) c.quadraticCurveTo(Rr[k * 2], Rr[k * 2 + 1], (Rr[k * 2] + Rr[k * 2 - 2]) / 2, (Rr[k * 2 + 1] + Rr[k * 2 - 1]) / 2);
+    c.lineTo(Rr[0], Rr[1]); c.closePath();
+  };
+  path();
+  c.strokeStyle = under; c.lineWidth = lerp(3.4, 3, q); c.stroke();
+  c.fillStyle = fill; c.fill();
+  if (twist) {
+    // twisted cotton, measured from the tip so it never swims
+    c.beginPath(); let next = 9;
+    for (let k = N - 1; k > 0; k--) {
+      const ax = pts[k * 2], ay = pts[k * 2 + 1], dx = pts[k * 2 - 2] - ax, dy = pts[k * 2 - 1] - ay, d = hypot(dx, dy) || 1, ux = dx / d, uy = dy / d, h = w * .4;
+      for (; next < d; next += 11) { const x = ax + ux * next, y = ay + uy * next; c.moveTo(x - uy * h - ux * 5, y + ux * h - uy * 5); c.quadraticCurveTo(x - ux, y - uy, x + uy * h + ux * 5, y - ux * h + uy * 5); }
+      next -= d;
+    }
+    c.lineWidth = 2.3; c.lineCap = 'butt'; c.strokeStyle = twist; c.stroke();
+  }
+}
+
+/* ---------- canvases ---------- */
+const $ = id => document.getElementById(id);
+const make = cv => { cv.width = W * R; cv.height = H * R; return cv.getContext('2d'); };
+const bg = make($('bg')), fg = make($('fg'));
+const lay = make(document.createElement('canvas'));
+const setCam = (c, cam) => c.setTransform(R * cam.s, 0, 0, R * cam.s, R * (W / 2 - cam.x * cam.s), R * (H / 2 - cam.y * cam.s));
+const setLocal = (c, cam, lift = 0) => { setCam(c, cam); c.translate(X0, Y0); c.scale(K, K); c.translate(0, lift); };
+const clear = c => { c.setTransform(1, 0, 0, 1, 0, 0); c.globalAlpha = 1; c.globalCompositeOperation = 'source-over'; c.clearRect(0, 0, W * R, H * R); };
+const stamp = () => { fg.setTransform(1, 0, 0, 1, 0, 0); fg.globalAlpha = 1; fg.drawImage(lay.canvas, 0, 0); };
+
+const grain = make($('grain'));
+const noise = document.createElement('canvas'); noise.width = noise.height = 512;
+{ const c = noise.getContext('2d'), d = c.createImageData(512, 512); let s = 1234567; for (let i = 0; i < d.data.length; i += 4) { s = (s * 1103515245 + 12345) % 2147483648; const v = (s >> 8) & 255; d.data[i] = d.data[i + 1] = d.data[i + 2] = v; d.data[i + 3] = 255; } c.putImageData(d, 0, 0); }
+
+/* ---------- words ---------- */
+function line(text, top) {
+  const el = document.createElement('div'); el.className = 'line'; el.style.top = top + 'px';
+  const spans = [...text].map(ch => { const s = document.createElement('span'); s.textContent = ch === ' ' ? '\u00a0' : ch; el.append(s); return s; });
+  $('words').append(el); return { el, spans };
+}
+const L1 = 286, L2 = 508;
+const drop1 = line('Drop off', L1), drop2 = line('a mop.', L2), pick1 = line('Pick up', L1), pick2 = line('a dog.', L2);
+
+function drawWords(t, cam) {
+  $('words').style.transform = `translate(${W / 2 - cam.x * cam.s}px,${H / 2 - cam.y * cam.s}px) scale(${cam.s})`;
+  const fallIn = (l, land, from) => { const u = clamp(t / land), y = -from * (1 - (.4 * u + .6 * u * u)); const sq = t > land ? exp(-9 * (t - land)) * sin(20 * (t - land)) * 14 : 0; return y + sq; };
+  [[drop2, .4, 300, TEXT_OUT], [drop1, .5, 290, TEXT_OUT + .1]].forEach(([l, land, from, out]) => {
+    const y = fallIn(l, land, from); l.el.style.visibility = t < out + .85 ? 'visible' : 'hidden';
+    l.spans.forEach((s, i) => { const q = max(0, t - out - (l.spans.length - 1 - i) * .032); s.style.transform = `translateY(${y + 3300 * q * q}px) rotate(${(hash(i * 3 + land * 10) - .5) * 70 * q}deg)`; });
+  });
+  [[pick1, TUG], [pick2, TUG + .13]].forEach(([l, at]) => {
+    l.el.style.visibility = t >= at ? 'visible' : 'hidden';
+    l.spans.forEach((s, i) => { const u = outExpo(prog(t, at + i * .028, at + .72 + i * .028)); s.style.transform = `translateY(${860 * (1 - u)}px) rotate(${(1 - u) * 9}deg)`; });
+  });
+}
+
+/* ---------- camera ---------- */
+function camera(t) {
+  const h = t - LAND, jolt = h > 0 ? exp(-9 * h) * sin(30 * h) * 15 : 0;
+  const s = keys(t, [[0, 1.07], [LAND, 1.0, outCubic], [2.1, 1.025, u => u], [2.66, 2.02], [3.16, 2.09, u => u], [3.72, 1.36, inOutSine], [4.3, 1.24, inOutSine], [4.5, 1.23, u => u], [5.15, 1, inOut], [8, 1.028, u => u]]);
+  const x = keys(t, [[0, 985], [LAND, 960, outCubic], [2.1, 966, u => u], [2.66, X0], [3.16, X0], [4.3, X0 - 20, inOutSine], [4.5, X0 - 20], [5.15, 960, inOut], [8, 968, u => u]]);
+  const y = keys(t, [[0, 510], [LAND, 540, outCubic], [2.1, 540], [2.66, 398], [3.16, 390, u => u], [3.72, 520, inOutSine], [4.3, 588, inOutSine], [4.5, 588], [5.15, 540, inOut], [8, 542, u => u]]);
+  return { x, y: y - jolt, s };
+}
+
+/* ---------- room ---------- */
+const HORIZON = 852;
+function drawRoom(t, cam, P) {
+  const c = bg; c.setTransform(R, 0, 0, R, 0, 0); c.fillStyle = '#7cc5de'; c.fillRect(0, 0, W, H);
+  setCam(c, cam);
+  let g = c.createLinearGradient(0, 0, 0, HORIZON); g.addColorStop(0, '#74bfda'); g.addColorStop(1, '#8dd0e5'); c.fillStyle = g; c.fillRect(-900, -900, 3800, HORIZON + 900);
+  g = c.createLinearGradient(0, HORIZON - 14, 0, 1160); g.addColorStop(0, '#5fafcc'); g.addColorStop(.16, '#58a8c7'); g.addColorStop(1, '#4b9abb'); c.fillStyle = g; c.fillRect(-900, HORIZON, 3800, 1200);
+  c.fillStyle = 'rgba(255,255,255,.16)'; c.fillRect(-900, HORIZON - 5, 3800, 5);
+  // window light, sliding slowly
+  const d = -60 + t * 16; c.fillStyle = 'rgba(255,255,255,.13)';
+  for (const [a, b] of [[1010, 1310], [1340, 1640]]) { c.beginPath(); c.moveTo(a + d + 190, -400); c.lineTo(b + d + 190, -400); c.lineTo(b + d - 60, HORIZON - 5); c.lineTo(a + d - 60, HORIZON - 5); c.closePath(); c.fill(); c.beginPath(); c.moveTo(a + d - 60, HORIZON); c.lineTo(b + d - 60, HORIZON); c.lineTo(b + d - 190, 1300); c.lineTo(a + d - 190, 1300); c.closePath(); c.fill(); }
+  // contact shadow
+  const near = 1 + P.lift / 520, wide = P.combing ? lerp(1, .86, prog(t, COMB_A, COMB_B)) : 1 + .12 * P.dip / 165;
+  c.save(); c.translate(X0 + 16, Y0 + 4); c.scale(1, .13);
+  const rr = lerp(560, 385, near) * wide; g = c.createRadialGradient(0, 0, rr * .25, 0, 0, rr); const al = lerp(.12, .62, near); g.addColorStop(0, `rgba(13,46,74,${al})`); g.addColorStop(.6, `rgba(13,46,74,${al * .55})`); g.addColorStop(1, 'rgba(13,46,74,0)');
+  c.fillStyle = g; c.beginPath(); c.arc(0, 0, rr, 0, 7); c.fill(); c.restore();
+}
+
+/* ---------- handle that becomes a leash ---------- */
+function drawHandle(c, P) {
+  const t = P.t, q = P.combing ? prog(t, 3.35, 4.5) : 0, soft = inOutSine(q);
+  const by = P.combing ? clamp(max(TOP - 30, P.comb), TOP - 30, NECK) : TOP - 30 + P.dip, bx = P.combing ? 0 : P.lean * -by + P.shiver * .5;
+  const slack = soft * (1 - P.taut);
+  const ex = lerp(bx + P.lean * 700, 330 + 30 * P.wag * .3, soft), ey = -1500;
+  const n = 110; c.beginPath();
+  for (let i = 0; i <= n; i++) {
+    const u = i / n, hy = by + (P.headUp || 0) * soft * .4;
+    let x = lerp(bx, ex, soft > 0 ? lerp(u, u ** .72, soft) : u), y = lerp(hy, ey, u);
+    x += soft * 150 * sin(PI * min(1, u * 1.7)) * (1 - .35 * P.taut) + slack * 62 * sin(u * 13 - t * 9) * sin(PI * u);
+    x += P.tug * 26 * sin(u * 9) * soft + soft * P.shakeLag * 26 * sin(PI * u) + soft * 5 * sin(t * 2.2 + u * 4);
+    i ? c.lineTo(x, y) : c.moveTo(x, y);
+  }
+  const w = lerp(30, 19, soft);
+  c.lineCap = 'round'; c.lineJoin = 'round';
+  c.strokeStyle = RED_D; c.lineWidth = w; c.stroke();
+  c.save(); c.translate(-w * .1, 0); c.strokeStyle = RED; c.lineWidth = w * .76; c.stroke(); c.translate(-w * .16, 0); c.strokeStyle = RED_L; c.lineWidth = w * .16; c.stroke(); c.restore();
+}
+function socket(c, P) {                     // the mop's clamp
+  const y = TOP - 34 + P.dip, sq = P.combing ? clamp((P.comb - (TOP - 34)) / 40) : 0;
+  c.save(); c.translate(P.lean * -y + P.shiver * .5, y); c.rotate(P.lean); if (P.combing) { c.translate(0, max(0, P.comb - y - 8)); }
+  c.scale(1 + sq * .5, 1 - sq * .5);
+  c.beginPath(); c.moveTo(-27, -46); c.lineTo(27, -46); c.quadraticCurveTo(38, -46, 42, -34); c.lineTo(66, 34); c.quadraticCurveTo(70, 52, 52, 54); c.quadraticCurveTo(0, 66, -52, 54); c.quadraticCurveTo(-70, 52, -66, 34); c.lineTo(-42, -34); c.quadraticCurveTo(-38, -46, -27, -46); c.closePath();
+  const g = c.createLinearGradient(-66, 0, 66, 0); g.addColorStop(0, RED); g.addColorStop(.28, '#ff6a4c'); g.addColorStop(.6, RED); g.addColorStop(1, RED_D); c.fillStyle = g; c.fill();
+  c.strokeStyle = 'rgba(120,28,10,.55)'; c.lineWidth = 5; c.beginPath(); c.moveTo(-62, 26); c.quadraticCurveTo(0, 40, 62, 26); c.stroke();
+  c.restore();
+}
+function collar(c, P) {
+  const age = P.t - passes(NECK); if (age < -.02) return;
+  const pop = 1 + .12 * exp(-8 * max(0, age)) * sin(22 * max(0, age)), dx = P.shakeLag * 14;
+  c.save(); c.translate(dx, NECK + P.headUp * .55); c.scale(pop, pop); c.rotate(P.shakeLag * .06);
+  c.lineCap = 'round'; const arc = () => { c.beginPath(); c.moveTo(-106, -22); c.quadraticCurveTo(0, 60, 106, -22); };
+  arc(); c.strokeStyle = RED_D; c.lineWidth = 42; c.stroke(); c.translate(0, -3); arc(); c.strokeStyle = RED; c.lineWidth = 34; c.stroke(); c.translate(0, -8); arc(); c.strokeStyle = RED_L; c.lineWidth = 4; c.stroke();
+  c.translate(0, 42); c.rotate(-P.shakeLag2 * .7 + .22 * exp(-3 * max(0, age)) * sin(11 * age) + P.tug * .3 + P.wag * .12);
+  c.fillStyle = INK; c.beginPath(); c.arc(0, 10, 9, 0, 7); c.fill();
+  c.fillStyle = '#d9b98c'; c.beginPath(); c.arc(0, 40, 28, 0, 7); c.fill(); c.fillStyle = '#fff3dc'; c.beginPath(); c.arc(-2, 38, 25, 0, 7); c.fill();
+  c.fillStyle = RED;                         // a little paw print on the tag
+  c.beginPath(); c.ellipse(-2, 46, 10, 8, 0, 0, 7); c.fill(); for (const [x, y] of [[-14, 35], [-6, 28], [3, 28], [11, 35]]) { c.beginPath(); c.arc(x, y, 3.9, 0, 7); c.fill(); }
+  c.restore();
+}
+
+/* ---------- face, the same one in the mop and on the dog ---------- */
+const soft = (c, x, y, r, a) => { const g = c.createRadialGradient(x, y, r * .3, x, y, r); g.addColorStop(0, `rgba(84,54,28,${a})`); g.addColorStop(1, 'rgba(84,54,28,0)'); c.fillStyle = g; c.beginPath(); c.arc(x, y, r, 0, 7); c.fill(); };
+function eyes(c, P) {
+  for (const s of [-1, 1]) {
+    c.save(); c.translate(s * 74, -556 - 9 * P.lookUp);
+    const o = P.eye;
+    if (o < .16) { c.strokeStyle = INK; c.lineWidth = 7; c.lineCap = 'round'; c.beginPath(); c.moveTo(-20, 0); c.quadraticCurveTo(0, 13, 20, 0); c.stroke(); }
+    else {
+      c.scale(1, o); soft(c, 0, 2, 44, .5);
+      c.fillStyle = '#11182b'; c.beginPath(); c.ellipse(0, 0, 25, 27, 0, 0, 7); c.fill();
+      c.fillStyle = '#fff'; c.beginPath(); c.ellipse(-8, -10 - 3 * P.lookUp, 8.5, 9, 0, 0, 7); c.fill(); c.globalAlpha = .7; c.beginPath(); c.arc(9, 9, 3.6, 0, 7); c.fill();
+    }
+    c.restore();
+  }
+}
+function nose(c, P, k = 1) {
+  if (k <= 0) return;
+  c.save(); c.translate(0, -494 + P.sniff * 4); c.scale(k * (1 + P.sniff * .05), k * (1 - P.sniff * .05));
+  soft(c, 0, 9, 58, .5);
+  c.fillStyle = '#11182b'; c.beginPath(); c.moveTo(-38, -10); c.bezierCurveTo(-36, -31, 36, -31, 38, -10); c.bezierCurveTo(39, 10, 14, 26, 0, 26); c.bezierCurveTo(-14, 26, -39, 10, -38, -10); c.fill();
+  c.fillStyle = 'rgba(255,255,255,.55)'; c.beginPath(); c.ellipse(-10, -15, 14, 5.5, -.12, 0, 7); c.fill();
+  c.restore();
+}
+function mouth(c, P) {
+  const o = P.tongue; c.lineCap = 'round'; c.lineJoin = 'round';
+  if (o > .02) { c.save(); c.translate(0, -438); c.scale(1, o * (1 + .05 * sin(P.t * 11))); c.fillStyle = '#7d2417'; c.beginPath(); c.moveTo(-34, -6); c.quadraticCurveTo(0, 6, 34, -6); c.quadraticCurveTo(28, 34, 0, 34); c.quadraticCurveTo(-28, 34, -34, -6); c.fill(); c.fillStyle = '#ff7f6b'; c.beginPath(); c.moveTo(-21, 4); c.quadraticCurveTo(0, 10, 21, 4); c.lineTo(20, 34); c.quadraticCurveTo(18, 56, 0, 56); c.quadraticCurveTo(-18, 56, -20, 34); c.closePath(); c.fill(); c.strokeStyle = '#d9533f'; c.lineWidth = 4; c.beginPath(); c.moveTo(0, 12); c.lineTo(0, 38); c.stroke(); c.restore(); }
+  c.strokeStyle = INK; c.lineWidth = 7; c.beginPath(); c.moveTo(0, -470); c.lineTo(0, -449); c.moveTo(-46, -455); c.quadraticCurveTo(-26, -430, 0, -447); c.quadraticCurveTo(26, -430, 46, -455); c.stroke();
+}
+
+/* ---------- the dog ---------- */
+const FILL = { tail: [[268, -312, 66, 72]], haunchL: [[-150, -98, 86, 92]], haunchR: [[150, -98, 86, 92]], hindL: [[-188, -26, 60, 28]], hindR: [[188, -26, 60, 28]], body: [[0, -232, 144, 174]], legL: [[-62, -128, 50, 114]], legR: [[62, -128, 50, 114]], pawL: [[-66, -28, 60, 30]], pawR: [[66, -28, 60, 30]], head: [[0, -528, 182, 160]], earL: [[-192, -506, 52, 118]], earR: [[192, -506, 52, 118]], top: [[0, -664, 88, 48]], muzzle: [[0, -462, 84, 52]] };
+function drawPart(c, part, P) {
+  const mv = mover(part, P);
+  c.save(); if (!P.done) { c.beginPath(); c.rect(-900, -1500, 1800, 1500 + P.comb); c.clip(); }
+  c.fillStyle = rgb(part[0] === 'e' ? mix(TAN_D, TAN_L, .5) : mix(FUR_D, FUR_L, .68));
+  for (const [cx, cy, rx, ry] of FILL[part]) { c.beginPath(); for (let i = 0; i < 28; i++) { const a = i / 28 * 2 * PI, [x, y] = mv(cx + cos(a) * rx * 1.03, cy + sin(a) * ry * 1.03); i ? c.lineTo(x, y) : c.moveTo(x, y); } c.closePath(); c.fill(); }
+  c.restore();
+  for (const s of byPart[part]) {
+    if (P.t < s.t0) continue;
+    const f = s.f, raw = prog(P.t, s.t0, s.t0 + .42), p = hair(raw), q = clamp(raw * 2.2);
+    const had = p < 1 && raw < .5 && mopPts(s, P) ? Float64Array.from(pts) : null;
+    const len = f.len * P.puff * (had ? 1 : clamp(p, 0, 1.3)), dx = cos(f.ang), dy = sin(f.ang);
+    for (let k = 0; k < N; k++) {
+      const u = k / (N - 1), b = f.curl * len * u * u;
+      let [x, y] = mv(f.x + dx * len * u - dy * b, f.y + dy * len * u + dx * b);
+      if (had) { x = lerp(had[k * 2], x, clamp(p, 0, 1.1)); y = lerp(had[k * 2 + 1], y, clamp(p, 0, 1.1)); }
+      pts[k * 2] = x; pts[k * 2 + 1] = y;
+    }
+    const D = f.tone ? TAN_D : FUR_D, Lt = f.tone ? TAN_L : FUR_L;
+    const col = mix(mix(MOP_D, MOP_L, s.lum), mix(D, Lt, f.lum), q);
+    lock(c, lerp(s.w, f.w, q), q, rgb(col), rgb(mix(MOP_D, mix(D, Lt, f.lum * .3), q), lerp(.8, .34, q)), null);
+    if (q > .6 && s.i % 3 === 0) {            // little curls
+      const m = floor(N / 2) * 2, x = pts[m], y = pts[m + 1], a0 = f.ang + (f.curl > 0 ? 0 : PI) + 1;
+      c.globalAlpha = (q - .6) * .6 * clamp(p); c.strokeStyle = rgb(mix(D, Lt, f.lum - .5)); c.lineWidth = 3.4; c.lineCap = 'round';
+      c.beginPath(); c.arc(x, y, f.w * .3, a0, a0 + 3.9); c.stroke(); c.globalAlpha = 1;
+    }
+  }
+}
+const shade = (c, x, y, rx, ry, a) => { c.save(); c.globalCompositeOperation = 'source-atop'; c.translate(x, y); c.scale(1, ry / rx); const g = c.createRadialGradient(0, 0, 0, 0, 0, rx); g.addColorStop(0, `rgba(120,74,36,${a})`); g.addColorStop(.55, `rgba(120,74,36,${a * .6})`); g.addColorStop(1, 'rgba(120,74,36,0)'); c.fillStyle = g; c.beginPath(); c.arc(0, 0, rx, 0, 7); c.fill(); c.restore(); };
+function drawDog(cam, P) {
+  if (!P.combing) return;
+  const c = lay; clear(c); setLocal(c, cam);
+  const down = y => prog(P.comb, y, y + 90);
+  drawPart(c, 'tail', P); shade(c, 165, -190, 90, 130, .4 * down(-160));
+  for (const p of ['haunchL', 'haunchR', 'hindL', 'hindR']) drawPart(c, p, P);
+  shade(c, 0, -170, 196, 210, .5 * down(-160));
+  drawPart(c, 'body', P);
+  shade(c, 0, -60, 170, 150, .62 * down(-120)); shade(c, 0, -190, 122, 120, .3 * down(-120));
+  drawPart(c, 'legL', P); drawPart(c, 'legR', P); shade(c, 0, -96, 22, 130, .75 * down(-60));
+  for (const x of [-66, 66]) shade(c, x, -52, 74, 34, .4 * down(-30));
+  drawPart(c, 'pawL', P); drawPart(c, 'pawR', P);
+  c.strokeStyle = 'rgba(120,78,40,.55)'; c.lineWidth = 5; c.lineCap = 'round'; c.globalAlpha = prog(P.t, 4.3, 4.5);
+  for (const x of [-66, 66, -194, 194]) for (const d of [-15, 15]) { c.beginPath(); c.moveTo(x + d, -20); c.lineTo(x + d * 1.12, -4); c.stroke(); }
+  c.globalAlpha = 1;
+  if (P.comb > NECK) { shade(c, 0, -350, 215, 96, .5 * prog(P.comb, NECK, NECK + 60)); }
+  collar(c, P);
+  stamp();
+  clear(c); setLocal(c, cam);
+  drawPart(c, 'head', P); drawPart(c, 'top', P);
+  const hm = mover('head', P);
+  for (const [x, y, rx, ry, a, k] of [[-150, -510, 66, 140, .5, -430], [150, -510, 66, 140, .5, -430], [0, -440, 124, 84, .34, -420]]) { const [X, Y] = hm(x, y); shade(c, X, Y, rx, ry, a * down(k)); }
+  for (const p of ['earL', 'earR', 'muzzle']) drawPart(c, p, P);
+  const [hx, hy] = mover('head', P)(0, -400);
+  c.save(); if (!P.done) { c.beginPath(); c.rect(-900, -1500, 1800, 1500 + P.comb); c.clip(); }
+  c.translate(hx, hy); c.rotate(P.headRot); c.translate(0, 400);
+  eyes(c, P); mouth(c, P); nose(c, P, 1);
+  c.restore();
+  stamp();
+}
+
+/* ---------- the mop ---------- */
+function drawMop(cam, P) {
+  if (P.done) return;
+  const c = lay; clear(c); setLocal(c, cam, P.lift);
+  c.save();
+  if (P.combing) { c.beginPath(); c.rect(-900, P.comb, 1800, 1500); c.clip(); }
+  // the dark inside of the mop
+  c.beginPath(); const g0 = { a: -.86, z: 0, out: .92, wave: 0, amp: 0, endY: -14, i: 3 }, g1 = { ...g0, a: .86 };
+  for (let k = 0; k <= 16; k++) { stringAt(g0, P, k / 16, tmp); k ? c.lineTo(tmp[0], tmp[1]) : c.moveTo(tmp[0], tmp[1]); }
+  for (let k = 16; k >= 0; k--) { stringAt(g1, P, k / 16, tmp); c.lineTo(tmp[0], tmp[1]); }
+  c.closePath(); c.fillStyle = 'rgb(112,99,79)'; c.fill(); c.restore();
+  let faced = false;
+  const face = () => { faced = true; if (P.part <= 0) return; c.save(); if (P.combing) { c.beginPath(); c.rect(-900, P.comb, 1800, 1500); c.clip(); } c.translate(P.shiver * .5, 0);
+    const g = c.createRadialGradient(0, -545, 20, 0, -545, 190); g.addColorStop(0, `rgba(222,208,180,${.42 * P.part})`); g.addColorStop(1, 'rgba(200,186,158,0)'); c.fillStyle = g; c.fillRect(-200, -740, 400, 400); eyes(c, P); c.restore(); };
+  for (const s of mopOrder) {
+    if (!faced && s.z > .3) face();
+    if (s.f && P.t >= s.t0) continue;
+    if (!mopPts(s, P)) continue;
+    const col = mix(MOP_D, MOP_L, s.lum);
+    lock(c, s.w, 0, rgb(col), 'rgba(62,51,36,.62)', s.z > .22 ? rgb(mix(col, [62, 51, 36], .5), .5) : null);
+  }
+  if (P.nose > 0 && !(P.combing && P.comb > -520)) { c.save(); c.translate(P.shiver * .5, 0); nose(c, P, P.nose); c.restore(); }
+  // side shade + shadow under the clamp or the comb
+  c.save(); c.globalCompositeOperation = 'source-atop';
+  let g = c.createLinearGradient(-320, 0, 330, 0); g.addColorStop(0, 'rgba(50,38,22,.12)'); g.addColorStop(.3, 'rgba(50,38,22,0)'); g.addColorStop(.62, 'rgba(50,38,22,0)'); g.addColorStop(1, 'rgba(50,38,22,.42)'); c.fillStyle = g; c.fillRect(-900, -1500, 1800, 1700);
+  const sy = P.combing ? P.comb : TOP + P.dip; g = c.createLinearGradient(0, sy, 0, sy + (P.combing ? 190 : 90)); g.addColorStop(0, 'rgba(40,28,14,.55)'); g.addColorStop(1, 'rgba(40,28,14,0)'); c.fillStyle = g; c.fillRect(-900, sy - 40, 1800, 260);
+  c.restore();
+  if (P.comb < NECK) socket(c, P);
+  stamp();
+}
+
+/* ---------- the comb ---------- */
+function drawComb(c, P) {
+  if (P.t < COMB_IN || P.t > COMB_B + .36) return;
+  const t = P.t, y = P.comb, wob = sin((t - COMB_IN) * 8.5);
+  c.save(); c.translate(26 + wob * 13, y); c.rotate(-.022 + wob * .017);
+  c.save(); c.shadowColor = 'rgba(16,28,52,.45)'; c.shadowBlur = 34 * R; c.shadowOffsetY = 20 * R;
+  const half = 372; c.fillStyle = INK; c.beginPath(); c.roundRect(-half, -46, half * 2, 78, 30); c.fill(); c.restore();
+  c.fillStyle = INK; for (let i = 0; i < 31; i++) { const x = lerp(-half + 24, half - 24, i / 30), end = i === 0 || i === 30, w = end ? 11 : 6.5, l = 128; c.beginPath(); c.moveTo(x - w, 20); c.lineTo(x + w, 20); c.lineTo(x + w * .55, l - 5); c.quadraticCurveTo(x, l + 5, x - w * .55, l - 5); c.closePath(); c.fill(); }
+  c.fillStyle = '#2f4470'; c.beginPath(); c.roundRect(-half + 22, -36, half * 2 - 44, 13, 7); c.fill();
+  c.fillStyle = 'rgba(255,255,255,.35)'; c.beginPath(); c.roundRect(-half + 30 + 40 * (t - COMB_IN), -33, 190, 6, 3); c.fill();
+  c.restore();
+}
+
+/* ---------- loose bits: dust, combed-out string, shaken-off fluff ---------- */
+function drawBits(c, P, front) {
+  const t = P.t;
+  if (!front) for (let i = 0; i < 22; i++) {  // dust
+    const q = t - LAND - hash(i + 50) * .05; if (q <= 0 || q > .85) continue;
+    const sd = i % 2 ? 1 : -1, d = outCubic(q / .85), x = sd * (210 + d * (120 + 200 * hash(i * 3))), y = -8 - d * 80 * hash(i * 7 + 1), r = (16 + 30 * hash(i * 5)) * (.4 + d) * (1 - prog(q, .4, .85) * .7);
+    c.fillStyle = `rgba(232,240,238,${.5 * (1 - q / .85)})`; c.beginPath(); c.arc(x, y, r, 0, 7); c.fill();
+  }
+  const bit = (x, y, a, len, w, col, und, curl) => { for (let k = 0; k < N; k++) { const u = k / (N - 1) - .5, b = curl * len * (u * u * 2); pts[k * 2] = x + cos(a) * len * u - sin(a) * b; pts[k * 2 + 1] = y + sin(a) * len * u + cos(a) * b; } lock(c, w, .6, col, und, null); };
+  for (let i = 0; i < 54; i++) {              // combed out
+    if ((hash(i * 11) > .45) !== front) continue;
+    const y0 = lerp(TOP + 70, -60, (i + .5) / 54), t0 = passes(y0), q = t - t0, life = .5 + .35 * hash(i * 3); if (q <= 0 || q > life) continue;
+    const sd = hash(i * 2.3) < .5 ? -1 : 1, x = sd * (190 + 90 * hash(i * 4)) + sd * q * (260 + 420 * hash(i * 6)), y = min(-8, y0 - q * (240 * hash(i * 8)) + 1250 * q * q), sc = 1 - prog(q, life * .65, life);
+    bit(x, y, hash(i) * 6 + q * 7 * sd, (50 + 62 * hash(i * 9)) * sc, (9 + 4 * hash(i * 15)) * sc, rgb(mix(MOP_D, MOP_L, .35 + .6 * hash(i * 12))), 'rgba(62,51,36,.5)', (hash(i * 17) - .5) * 1.3);
+  }
+  for (let i = 0; i < 64; i++) {              // shaken off
+    if ((hash(i * 13) > .5) !== front) continue;
+    const q = t - SHAKE - .05 - .3 * hash(i * 1.9), life = .55 + .4 * hash(i * 3.7); if (q <= 0 || q > life) continue;
+    const a = -PI * hash(i * 2.7), v = 620 + 620 * hash(i * 5.5), dr = (1 - exp(-3 * q)) / 3, x = cos(a) * (215 + v * dr), y = -520 + sin(a) * (185 + v * dr) + 420 * q * q + 90 * (hash(i * 21) - .3), sc = sin(PI * min(1, q / life * .92 + .08));
+    bit(x, y, a + q * 5 * (hash(i * 8) - .5), 34 * sc, 25 * sc, rgb(mix(FUR_D, FUR_L, .55 + .45 * hash(i))), 'rgba(190,160,120,.4)', .25);
+  }
+}
+
+/* ---------- one frame ---------- */
+window.seek = t => {
+  t = clamp(t, 0, FILM.seconds);
+  const cam = camera(t), P = pose(t);
+  drawRoom(t, cam, P); drawWords(t, cam);
+  clear(fg);
+  setLocal(fg, cam, P.lift); drawHandle(fg, P);
+  setLocal(fg, cam); drawBits(fg, P, false);
+  drawDog(cam, P); drawMop(cam, P);
+  setLocal(fg, cam); drawComb(fg, P); drawBits(fg, P, true);
+  const f = floor(t * 30 + 1e-4), c = grain; c.setTransform(1, 0, 0, 1, 0, 0);
+  const ox = floor(hash(f) * 512), oy = floor(hash(f + 99) * 512); for (let y = -oy; y < H * R; y += 512) for (let x = -ox; x < W * R; x += 512) c.drawImage(noise, x, y);
+};
+
+await document.fonts.load('800 100px Inter');
+if (STILL) window.seek(0);
+else {
+  const fit = () => { const s = min(innerWidth / W, innerHeight / H); $('film').style.transform = `translate(${(innerWidth - W * s) / 2}px,${(innerHeight - H * s) / 2}px) scale(${s})`; };
+  addEventListener('resize', fit); fit();
+  const t0 = performance.now(); const tick = n => { window.seek(max(0, (n - t0) / 1000) % FILM.seconds); requestAnimationFrame(tick); }; requestAnimationFrame(tick);
+}
+</script>
+</body>
+</html>

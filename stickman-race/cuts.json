@@ -1,0 +1,13 @@
+{
+  "first": [
+    "race",
+    "rematch"
+  ],
+  "final": [
+    "race",
+    "extra",
+    "training",
+    "rematch",
+    "together"
+  ]
+}

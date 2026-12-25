@@ -1,0 +1,4 @@
+interface:
+  display_name: "Pixel Science"
+  short_description: "Make a pixel art science Short with a cutaway replay"
+  default_prompt: "Use $pixel-science to plan and render an original vertical pixel art explainer."

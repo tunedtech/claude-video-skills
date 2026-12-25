@@ -1,0 +1,10 @@
+Format my two edits as JSON for the stickman-race player. Return only {"first":[...],"final":[...]} with an ordered array of shot IDs for each version. Use only these IDs, once per cut at most.
+
+race = Blue loses the race while dragging one tire.
+extra = Blue clips on a second tire.
+training = Blue learns to run with both tires.
+rematch = Both race without tires and Blue wins.
+together = Red copies Blue and they train together.
+
+First cut: show Blue losing, then skip straight to him winning the rematch. End there.
+Final cut: The guy dragging the tire loses. He turns around, and instead of taking it off, he clips on a second one. Show the training, then the rematch. After the rematch, have Red copy him. No other text.

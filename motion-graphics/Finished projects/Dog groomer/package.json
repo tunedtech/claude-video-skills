@@ -1,0 +1,15 @@
+{
+  "name": "motion-graphics",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Turn something flat into motion graphics, in code",
+  "type": "module",
+  "engines": { "node": ">=20" },
+  "scripts": {
+    "play": "node film.mjs play",
+    "look": "node film.mjs look",
+    "check": "node film.mjs check",
+    "movie": "node film.mjs export"
+  },
+  "dependencies": { "playwright-core": "1.56.1" }
+}

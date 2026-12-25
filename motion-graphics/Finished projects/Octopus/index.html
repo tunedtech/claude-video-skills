@@ -1,0 +1,399 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Three hearts</title>
+<style>
+@font-face { font-family: Inter; font-weight: 700; src: url(fonts/inter-700.woff2) format('woff2'); }
+@font-face { font-family: Inter; font-weight: 800; src: url(fonts/inter-800.woff2) format('woff2'); }
+html, body { margin: 0; height: 100%; background: #14081a; overflow: hidden; }
+#stage { position: absolute; left: 0; top: 0; width: 1080px; height: 1920px; overflow: hidden; transform-origin: 0 0; background: #2b1433; }
+canvas { position: absolute; inset: 0; width: 1080px; height: 1920px; }
+.line { position: absolute; left: 90px; white-space: nowrap; font-family: Inter, sans-serif; font-weight: 800; letter-spacing: -0.045em; line-height: 1; transform-origin: 0 100%; }
+/* each word sits in its own mask, padded so tails and commas are not cut */
+.m { display: inline-block; overflow: hidden; padding: .12em .06em .24em; margin: -.12em -.06em -.24em; vertical-align: top; }
+.w, .c { display: inline-block; will-change: transform; }
+.pale { color: #e6f1ea; }
+.ink { color: #2b1433; }
+</style>
+</head>
+<body>
+<div id="stage">
+  <canvas id="c" width="1080" height="1920"></canvas>
+  <div id="text"></div>
+</div>
+<script>
+window.FILM = { width: 1080, height: 1920, seconds: 10 };
+const W = 1080, H = 1920, TAU = Math.PI * 2;
+const INK = '#2b1433', ACC = '#ff4a26', PALE = '#e6f1ea';
+const ctx = document.getElementById('c').getContext('2d');
+
+/* ---------- timing: everything hangs off these ---------- */
+const T = { split: 1.2, pull: 2.92, pick: 3.85, swim1: 4.85, wake: 6.35, swim2: 7.2 };
+
+/* ---------- small maths ---------- */
+const clamp = (x, a = 0, b = 1) => Math.min(b, Math.max(a, x));
+const lerp = (a, b, k) => a + (b - a) * k;
+const prog = (t, a, d) => clamp((t - a) / d);
+const out3 = k => 1 - (1 - k) ** 3, out5 = k => 1 - (1 - k) ** 5, in3 = k => k ** 3;
+const io = k => k < .5 ? 4 * k ** 3 : 1 - (-2 * k + 2) ** 3 / 2;
+const pull = k => k < .3 ? 0.18 * (k / .3) ** 2.4 : 0.18 + 0.82 * (1 - (1 - (k - .3) / .7) ** 3.2);
+const back = k => 1 + 2.1 * (k - 1) ** 3 + 1.1 * (k - 1) ** 2;
+const E = { l: k => k, o: out3, o5: out5, i: in3, io, b: back };
+function track(t, keys) {
+  if (t <= keys[0][0]) return keys[0][1];
+  for (let i = 1; i < keys.length; i++) if (t < keys[i][0]) {
+    const [t0, a] = keys[i - 1], [t1, b, e = 'io'] = keys[i];
+    return lerp(a, b, E[e]((t - t0) / (t1 - t0)));
+  }
+  return keys.at(-1)[1];
+}
+function rng(s) { return () => { s = (s + 0x6D2B79F5) | 0; let t = Math.imul(s ^ s >>> 15, 1 | s); t = t + Math.imul(t ^ t >>> 7, 61 | t) ^ t; return ((t ^ t >>> 14) >>> 0) / 4294967296; }; }
+
+/* ---------- heartbeats ---------- */
+const MID = [-.05, .58, 1.2, 1.86, 2.5, 3.2, 3.85, 4.42, T.wake, 6.8];
+const SIDE = []; for (let t = 1.86; t < 4.8; t += .64) SIDE.push(t); for (let t = 4.95; t < 10.2; t += .47) SIDE.push(t);
+const env = d => d < 0 ? 0 : d < .07 ? Math.sin(d / .07 * Math.PI / 2) : Math.exp(-(d - .07) * 9);
+const beat = (list, t) => { let v = 0; for (const b of list) if (t >= b && t < b + 1) v += env(t - b) + .45 * env(t - b - .17); return v; };
+// how full the middle heart is: drains when it swims, fills when it rests
+const level = t => track(t, [[T.swim1, 1], [T.swim1 + .42, 0, 'io'], [T.wake - .16, 0], [T.wake + .1, 1, 'o'], [T.swim2, 1], [T.swim2 + .42, 0, 'io']]);
+
+/* ---------- how far it has swum (pixels of sea that went past) ---------- */
+const kick = (d, A, b, c) => d <= 0 ? 0 : A * (1 - (1 + d / b) * Math.exp(-d / b)) + c * (d - b * (1 - Math.exp(-d / b)));
+const swum = t => kick(t - T.swim1, 1900, .2, 170) + kick(t - T.swim2, 1700, .22, 330) + kick(t - 8.35, 420, .22, 0) + kick(t - 9.3, 420, .22, 0);
+const speed = t => (swum(t + .01) - swum(t - .01)) / .02;
+
+/* ---------- poses: rest, crouch, jet, open ---------- */
+// arm heading from straight down, turning outward: a0 + a1*s + a2*s^3. len, body width, body height
+const POSE = {
+  rest:   { a0: [.30, .62, .98, 1.22], a1: [.95, .95, .55, .35], a2: [2.6, -2.2, 3.3, 3.2], len: .8, sx: 1, sy: 1, wave: .10 },
+  crouch: { a0: [.60, .95, 1.25, 1.5], a1: [1.3, 1.1, .7, .3], a2: [3.4, -3.8, 3.6, 3.3], len: .74, sx: 1.11, sy: .9, wave: .04 },
+  jet:    { a0: [.05, .22, .36, .5], a1: [-.02, -.25, -.4, -.55], a2: [.1, .12, .1, .12], len: 1.4, sx: .95, sy: 1.1, wave: .30 },
+  open:   { a0: [.45, .85, 1.2, 1.5], a1: [.1, -.1, -.3, -.5], a2: [-.9, -1.0, -1.1, -1.0], len: .98, sx: 1.05, sy: .97, wave: .12 },
+  tuck:   { a0: [.12, .34, .56, .76], a1: [0, -.3, -.5, -.7], a2: [.1, .1, .1, .1], len: 1.22, sx: 1.0, sy: 1.04, wave: .26 },
+};
+const KEYS = [[0, 'rest'], [4.36, 'rest'], [4.8, 'crouch', 'io'], [5.08, 'jet', 'o'], [5.75, 'jet'], [6.4, 'open', 'io'], [6.8, 'open'], [7.16, 'crouch', 'io'], [7.44, 'jet', 'o'],
+  [7.9, 'jet'], [8.35, 'tuck', 'io'], [8.62, 'jet', 'o'], [8.85, 'jet'], [9.3, 'tuck', 'io'], [9.57, 'jet', 'o'], [11, 'jet']];
+function pose(t, get) {
+  if (t <= 0) return get(POSE.rest);
+  for (let i = 1; i < KEYS.length; i++) if (t < KEYS[i][0]) {
+    const a = KEYS[i - 1], b = KEYS[i];
+    return lerp(get(POSE[a[1]]), get(POSE[b[1]]), E[b[2] || 'l']((t - a[0]) / (b[0] - a[0])));
+  }
+  return get(POSE.jet);
+}
+
+/* ---------- camera ---------- */
+const Z = t => {
+  const a = lerp(6.1, 5.4, prog(t, 0, T.pull)), k = pull(prog(t, T.pull, 1.05));
+  const z = track(t, [[0, 1.24], [T.pick, 1.24], [4.5, 1.32], [4.82, 1.2], [5.5, 1.24, 'o'], [6.4, 1.16], [7.1, 1.13], [7.9, 1.17, 'o'], [10, 1.21, 'l']]);
+  return Math.exp(lerp(Math.log(a), Math.log(z), k));
+};
+const BY = t => track(t, [[0, 1120], [T.pull, 1120], [3.95, 1070, 'io'], [4.36, 1070], [4.82, 1165, 'io'], [5.2, 1120, 'o'], [5.75, 1140], [6.4, 1190], [7.14, 1252], [7.5, 1194, 'o'], [8.2, 1204], [10, 1212]]);
+const TILT = t => track(t, [[4.8, 0], [5.3, -.035, 'o'], [6.3, .03], [7.2, 0], [7.7, .03, 'o'], [10, -.015]]);
+
+/* ---------- fixed scenery, made once ---------- */
+const r1 = rng(7), SPOTS = [];
+while (SPOTS.length < 120) { const x = (r1() * 2 - 1) * 285, y = -310 + r1() * 610; if ((x / 285) ** 2 + ((y + 20) / 320) ** 2 < .94) SPOTS.push([x, y, 3 + r1() * r1() * 11]); }
+const r2 = rng(21), MOTES = Array.from({ length: 70 }, () => ({ x: r2() * W, y: r2() * 2200, d: .35 + r2() * .8, r: 2 + r2() * 5, p: r2() * TAU }));
+const r3 = rng(4), NEAR = Array.from({ length: 7 }, (_, i) => ({ x: (i % 2 ? .82 + r3() * .2 : r3() * .18) * W, y: r3() * 3200, d: 1.7 + r3() * .6, r: 22 + r3() * 34 }));
+const r4 = rng(99), PUFF = Array.from({ length: 34 }, () => ({ a: (r4() - .5) * 1.0, v: 260 + r4() * 620, r: 6 + r4() * 20, b: r4() * .3, p: r4() * TAU }));
+const r5 = rng(12), PEB = Array.from({ length: 16 }, () => ({ x: -620 + r5() * 1240, y: 30 + r5() * 190, r: 9 + r5() * 24 }));
+const KELP = [{ x: 60, d: .55, s: 1.0, c: '#78aca2', p: 0 }, { x: 1010, d: .55, s: 1.1, c: '#78aca2', p: 2 }, { x: 215, d: .34, s: .65, c: 'rgba(120,172,162,.42)', p: 4 }, { x: 860, d: .34, s: .6, c: 'rgba(120,172,162,.42)', p: 1 }];
+const grain = document.createElement('canvas'); grain.width = grain.height = 256;
+{ const g = grain.getContext('2d'), im = g.createImageData(256, 256), r = rng(3); for (let i = 0; i < im.data.length; i += 4) { const v = r() * 255; im.data[i] = im.data[i + 1] = im.data[i + 2] = v; im.data[i + 3] = 255; } g.putImageData(im, 0, 0); }
+const wrap = (y, h) => ((y % h) + h) % h;
+
+/* ---------- sea ---------- */
+function sea(t, z, by) {
+  const s = swum(t), v = speed(t);
+  let g = ctx.createLinearGradient(0, 0, 0, H);
+  g.addColorStop(0, '#dcede4'); g.addColorStop(.45, '#bfdcd3'); g.addColorStop(1, '#8dbbb2');
+  ctx.fillStyle = g; ctx.fillRect(0, 0, W, H);
+  // shafts of light from above
+  ctx.save(); ctx.globalCompositeOperation = 'soft-light';
+  for (let i = 0; i < 5; i++) {
+    const x = 60 + i * 250 + Math.sin(t * .5 + i * 1.7) * 60, w = 70 + 40 * Math.sin(t * .7 + i * 2.3);
+    g = ctx.createLinearGradient(0, 0, 0, 1500); g.addColorStop(0, 'rgba(255,255,255,.75)'); g.addColorStop(1, 'rgba(255,255,255,0)');
+    ctx.fillStyle = g; ctx.beginPath(); ctx.moveTo(x - w, -20); ctx.lineTo(x + w, -20); ctx.lineTo(x + w * 2.2 - 260, 1500); ctx.lineTo(x - w * 2.2 - 260, 1500); ctx.fill();
+  }
+  ctx.restore();
+  const far = clamp(z / 1.2, 1, 1.6);
+  ctx.save(); ctx.translate(540, 1100); ctx.scale(far, far); ctx.translate(-540, -1100);
+  for (const k of KELP) kelp(k, t, s);
+  ctx.restore();
+  for (const m of MOTES) {
+    const y = wrap(m.y + s * m.d + t * 14 * m.d, 2200) - 140, x = m.x + Math.sin(t * .8 + m.p) * 14, l = clamp(v * m.d * .022, 0, 90);
+    ctx.strokeStyle = 'rgba(255,255,255,' + (.35 + .3 * m.d) + ')'; ctx.lineWidth = m.r * m.d; ctx.lineCap = 'round';
+    ctx.beginPath(); ctx.moveTo(x, y - l); ctx.lineTo(x, y + .1); ctx.stroke();
+  }
+  floor(t, z, by + 530 * z - (by - 1070) + s * 1.0);
+}
+function kelp(k, t, s) {
+  const off = s * k.d, step = 118 * k.s, first = Math.floor(-off / step) - 2;
+  const X = y => k.x + Math.sin((y - off) * .0032 + k.p + t * .7) * 34 * k.s;
+  ctx.fillStyle = ctx.strokeStyle = k.c; ctx.lineWidth = 13 * k.s; ctx.beginPath();
+  for (let y = -60; y <= H + 60; y += 40) y < 0 ? ctx.moveTo(X(y), y) : ctx.lineTo(X(y), y); ctx.stroke();
+  for (let n = first; n < first + (H + 400) / step + 3; n++) {
+    const y = n * step + off, sd = n & 1 ? 1 : -1, L = (150 + 40 * Math.sin(n * 2.1)) * k.s;
+    ctx.save(); ctx.translate(X(y), y); ctx.rotate(sd * (.95 + .12 * Math.sin(t * 1.1 + n)) - Math.PI / 2 * (1 + 0) );
+    ctx.beginPath(); ctx.moveTo(0, 0); ctx.quadraticCurveTo(L * .4, -34 * k.s, L, 0); ctx.quadraticCurveTo(L * .4, 34 * k.s, 0, 0); ctx.fill(); ctx.restore();
+  }
+}
+function floor(t, z, y) {
+  if (y > H + 200) return;
+  ctx.save(); ctx.translate(540, y); ctx.scale(z, z);
+  const bed = (o, c) => { ctx.fillStyle = c; ctx.beginPath(); ctx.moveTo(-900, 1400); for (let x = -900; x <= 900; x += 30) ctx.lineTo(x, o + Math.sin(x * .006 + o) * 20 + Math.sin(x * .017) * 6); ctx.lineTo(900, 1400); ctx.fill(); };
+  bed(-64, '#7fb0a7'); bed(0, '#6a9d95');
+  for (const p of PEB) { ctx.fillStyle = '#5b8c86'; ctx.beginPath(); ctx.ellipse(p.x, p.y, p.r * 1.4, p.r * .75, 0, 0, TAU); ctx.fill(); ctx.fillStyle = 'rgba(230,241,234,.28)'; ctx.beginPath(); ctx.ellipse(p.x - p.r * .3, p.y - p.r * .25, p.r * .7, p.r * .25, 0, 0, TAU); ctx.fill(); }
+  // the shadow loosens as it lifts off
+  const lift = clamp(swum(t) / 500), g = ctx.createRadialGradient(0, 0, 10, 0, 0, 420 + 160 * lift);
+  g.addColorStop(0, `rgba(43,20,51,${.5 * (1 - lift)})`); g.addColorStop(1, 'rgba(43,20,51,0)');
+  ctx.save(); ctx.translate(0, 26); ctx.scale(1, .2); ctx.fillStyle = g; ctx.fillRect(-700, -700, 1400, 1400); ctx.restore();
+  // sand kicked up at take-off
+  const d = t - T.swim1;
+  if (d > 0 && d < 1.4) for (let i = 0; i < 22; i++) {
+    const p = PUFF[i], sd = i & 1 ? 1 : -1, e = 1 - Math.exp(-d * 5);
+    ctx.fillStyle = `rgba(127,176,167,${.85 * (1 - d / 1.4)})`; ctx.beginPath(); ctx.arc(sd * (60 + p.v * .75 * e), -20 - p.r * 7 * e, p.r * (1.2 + 2.4 * e), 0, TAU); ctx.fill();
+  }
+  ctx.restore();
+}
+
+/* ---------- octopus. (0,0) is the middle heart ---------- */
+function bodyPath(sx, sy) {
+  const p = new Path2D(), P = (x, y) => [x * sx, y < 0 ? y * sy : y * lerp(1, sy, .5)];
+  p.moveTo(...P(0, -305));
+  p.bezierCurveTo(...P(175, -305), ...P(305, -180), ...P(305, -10));
+  p.bezierCurveTo(...P(305, 100), ...P(214, 118), ...P(206, 176));
+  p.bezierCurveTo(...P(202, 215), ...P(214, 250), ...P(190, 285));
+  p.bezierCurveTo(...P(120, 318), ...P(-120, 318), ...P(-190, 285));
+  p.bezierCurveTo(...P(-214, 250), ...P(-202, 215), ...P(-206, 176));
+  p.bezierCurveTo(...P(-214, 118), ...P(-305, 100), ...P(-305, -10));
+  p.bezierCurveTo(...P(-305, -180), ...P(-175, -305), ...P(0, -305));
+  p.closePath(); return p;
+}
+const LEN = [450, 520, 455, 425], N = 40;
+function arm(t, i, sd) {
+  const sy = pose(t, p => p.sy), sx = pose(t, p => p.sx), pts = [];
+  let x = sd * [38, 92, 132, 146][i] * sx, y = [268, 262, 250, 238][i] * lerp(1, sy, .5);
+  const L = LEN[i] / N, ph = i * 1.3 + (sd > 0 ? 0 : .7);
+  for (let n = 0; n <= N; n++) {
+    const s = n / N, tt = t - s * .2 - i * .012;          // the tip hears about it later than the root
+    const wv = pose(tt, p => p.wave);
+    const a = pose(tt, p => p.a0[i]) + pose(tt, p => p.a1[i]) * s + pose(tt, p => p.a2[i]) * s ** 3 + Math.sin(t * 5.2 - s * 5.5 + ph) * wv * (.25 + s) + Math.sin(t * 1.5 + ph) * .05 * s;
+    const w = 47 * (1 - s) ** .85 + 5;
+    pts.push([x, y, a, w]);
+    const l = L * pose(tt, p => p.len); x += Math.sin(a) * sd * l; y += Math.cos(a) * l;
+  }
+  return pts;
+}
+function drawArm(pts, sd, col, rim, dots) {
+  const A = [], B = [];
+  for (const [x, y, a, w] of pts) { const nx = Math.cos(a) * sd, ny = -Math.sin(a); A.push([x + nx * w, y + ny * w]); B.push([x - nx * w, y - ny * w]); }
+  ctx.fillStyle = col; ctx.beginPath(); A.forEach((p, i) => i ? ctx.lineTo(...p) : ctx.moveTo(...p));
+  B.reverse().forEach(p => ctx.lineTo(...p)); ctx.closePath(); ctx.fill();
+  const e = pts.at(-1); ctx.beginPath(); ctx.arc(e[0], e[1], e[3], 0, TAU); ctx.fill();
+  // light along the top edge, suckers along the underside
+  ctx.lineCap = 'round'; ctx.strokeStyle = rim;
+  for (let n = 3; n < N; n++) { const [x, y, a, w] = pts[n], q = pts[n + 1], k = .62; ctx.lineWidth = w * .16; ctx.beginPath(); ctx.moveTo(x + Math.cos(a) * sd * w * k, y - Math.sin(a) * w * k); ctx.lineTo(q[0] + Math.cos(q[2]) * sd * q[3] * k, q[1] - Math.sin(q[2]) * q[3] * k); ctx.stroke(); }
+  ctx.fillStyle = dots;
+  for (let n = 5; n < N; n += 2) { const [x, y, a, w] = pts[n]; ctx.beginPath(); ctx.arc(x - Math.cos(a) * sd * w * .5, y + Math.sin(a) * w * .5, w * .23, 0, TAU); ctx.fill(); }
+}
+function web(all, col, at) {
+  // skin stretched between the arms
+  ctx.fillStyle = col; ctx.beginPath(); const p = all.map(a => a[at]);
+  ctx.moveTo(all[0][0][0], all[0][0][1] - 20); ctx.lineTo(p[0][0], p[0][1]);
+  for (let i = 1; i < p.length; i++) { const mx = (p[i - 1][0] + p[i][0]) / 2, my = (p[i - 1][1] + p[i][1]) / 2; ctx.quadraticCurveTo(lerp(mx, 0, .16), lerp(my, 250, .3), p[i][0], p[i][1]); }
+  ctx.lineTo(all.at(-1)[0][0], all.at(-1)[0][1] - 20); ctx.fill();
+}
+function eye(t, x, y, sd) {
+  const blink = Math.max(...[3.62, 6.18, 8.05].map(b => { const d = Math.abs(t - b); return d < .09 ? 1 - d / .09 : 0; }));
+  const lid = clamp(Math.max(blink, track(t, [[4.4, .12], [4.8, .45], [5.0, 0, 'o'], [10, 0]])), 0, .96);
+  // it glances up at the heart that quits
+  const up = track(t, [[5.2, 0], [5.42, 1, 'o'], [6.0, 1], [6.2, 0], [7.65, 0], [7.85, 1, 'o'], [8.5, 1], [8.7, 0]]);
+  ctx.save(); ctx.translate(x, y);
+  ctx.fillStyle = '#3d2047'; ctx.beginPath(); ctx.ellipse(0, 0, 71, 67, 0, 0, TAU); ctx.fill();
+  ctx.beginPath(); ctx.ellipse(0, 0, 55, 52 * (1 - lid) + .5, 0, 0, TAU); ctx.fillStyle = PALE; ctx.fill(); ctx.clip();
+  ctx.fillStyle = INK; ctx.beginPath(); ctx.roundRect(-34 - sd * 7 * up, -13 - 17 * up, 68, 27, 13.5); ctx.fill();
+  ctx.fillStyle = '#fff'; ctx.beginPath(); ctx.arc(-20, -8 - 17 * up, 7, 0, TAU); ctx.fill();
+  ctx.fillStyle = 'rgba(43,20,51,.2)'; ctx.beginPath(); ctx.ellipse(0, -66, 84, 40, 0, 0, TAU); ctx.fill();
+  ctx.restore();
+}
+function octopus(t, z, x, y) {
+  const sx = pose(t, p => p.sx) * (1 + .008 * Math.sin(t * 2.4)), sy = pose(t, p => p.sy) * (1 - .008 * Math.sin(t * 2.4));
+  ctx.save(); ctx.translate(x, y); ctx.rotate(TILT(t)); ctx.scale(z, z);
+  if (z < 4.6) {
+    const arms = [0, 1, 2, 3].map(i => [arm(t, i, -1), arm(t, i, 1)]);
+    web([arms[3][0], arms[2][0], arms[1][0], arms[0][0], arms[0][1], arms[1][1], arms[2][1], arms[3][1]], INK, 13);
+    for (const i of [3, 1]) [0, 1].forEach(j => drawArm(arms[i][j], j ? 1 : -1, '#47274f', '#6a4370', '#8b6190'));
+    jets(t);
+    for (const i of [2, 0]) [0, 1].forEach(j => drawArm(arms[i][j], j ? 1 : -1, INK, '#5a3462', '#9a6c9b'));
+  }
+  const body = bodyPath(sx, sy);
+  let g = ctx.createRadialGradient(-110, -170, 20, 0, -20, 430);
+  g.addColorStop(0, '#5a3363'); g.addColorStop(.5, '#3d1e47'); g.addColorStop(.8, INK); g.addColorStop(1, INK);
+  ctx.fillStyle = g; ctx.fill(body);
+  ctx.save(); ctx.clip(body);
+  // skin spots open as each beat passes through them
+  for (const [px, py, r] of SPOTS) {
+    const d = Math.hypot(px, py); let k = 0;
+    for (const b of MID) { const u = (t - b) * 620 - d; if (u > -60 && u < 170) k += Math.exp(-(((u - 30) / 55) ** 2)); }
+    for (const s of [-1, 1]) for (const b of SIDE) { const u = (t - b) * 420 - Math.hypot(px - s * 178, py - 58); if (u > -60 && u < 90) k += .5 * Math.exp(-(((u - 10) / 35) ** 2)) * clamp(1.3 - u / 90) * clamp(1.4 - Math.hypot(px - s * 178, py - 58) / 150); }
+    ctx.fillStyle = `rgba(150,104,150,${(.2 + .35 * clamp(k)) * clamp(2.6 / z, .5, 1)})`; ctx.beginPath(); ctx.arc(px * sx, py * sy, r * (1 + .7 * k), 0, TAU); ctx.fill();
+  }
+  // light on the shoulder, shade at the far edge
+  ctx.beginPath(); ctx.rect(-500, -500, 1000, 705); ctx.clip();
+  g = ctx.createLinearGradient(-300, -260, 300, 200); g.addColorStop(0, 'rgba(214,176,214,.5)'); g.addColorStop(.52, 'rgba(214,176,214,0)');
+  ctx.strokeStyle = g; ctx.lineWidth = 30; ctx.stroke(body);
+  g = ctx.createLinearGradient(-300, -260, 300, 200); g.addColorStop(.5, 'rgba(16,4,22,0)'); g.addColorStop(1, 'rgba(16,4,22,.6)');
+  ctx.strokeStyle = g; ctx.lineWidth = 64; ctx.stroke(body);
+  ctx.restore();
+  for (const s of [-1, 1]) eye(t, s * 138 * lerp(1, sx, .6), 208 * lerp(1, sy, .5), s);
+  ctx.restore();
+}
+function jets(t) {
+  for (const t0 of [T.swim1, T.swim2, 8.35, 9.3]) for (const [i, p] of PUFF.entries()) {
+    if (t0 > 8 && i > 14) break;
+    const d = t - t0 - p.b * .6; if (d < 0 || d > 1.1) continue;
+    const e = 1 - Math.exp(-d * 4), yy = 300 + p.v * 1.5 * e, xx = Math.sin(p.a) * p.v * 1.1 * e + Math.sin(d * 7 + p.p) * 8, r = p.r * (.5 + e) * (1 - (d / 1.1) ** 4);
+    ctx.fillStyle = 'rgba(230,241,234,.38)'; ctx.strokeStyle = 'rgba(240,248,243,.95)'; ctx.lineWidth = 3; ctx.beginPath(); ctx.arc(xx, yy, Math.max(.1, r), 0, TAU); ctx.fill(); ctx.stroke();
+  }
+}
+
+/* ---------- hearts ---------- */
+const HEART = new Path2D('M0 .455C-.05 .455 -.5 .14 -.5 -.17C-.5 -.35 -.38 -.455 -.245 -.455C-.13 -.455 -.045 -.39 0 -.3C.045 -.39 .13 -.455 .245 -.455C.38 -.455 .5 -.35 .5 -.17C.5 .14 .05 .455 0 .455Z');
+function heart(x, y, w, fill, rot, t) {
+  ctx.save(); ctx.translate(x, y); ctx.rotate(rot); ctx.scale(w, w);
+  ctx.save(); ctx.shadowColor = 'rgba(12,2,16,.5)'; ctx.shadowBlur = w * .09; ctx.shadowOffsetY = w * .045; ctx.fillStyle = '#1b0a21'; ctx.fill(HEART); ctx.restore();
+  if (fill > .002) {
+    ctx.save(); ctx.clip(HEART);
+    const top = lerp(.47, -.52, fill), slosh = fill < .999 ? .03 : 0;
+    ctx.beginPath(); ctx.moveTo(-.6, .6); for (let i = 0; i <= 24; i++) { const u = -.6 + i * .05; ctx.lineTo(u, top + Math.sin(u * 9 + t * 22) * slosh); } ctx.lineTo(.6, .6); ctx.closePath();
+    const g = ctx.createRadialGradient(-.2, -.24, .02, 0, -.02, .66); g.addColorStop(0, '#ff7d55'); g.addColorStop(.38, ACC); g.addColorStop(1, '#c62a10');
+    ctx.fillStyle = g; ctx.fill();
+    ctx.globalAlpha = clamp(fill * 3 - 2); ctx.strokeStyle = 'rgba(255,226,210,.75)'; ctx.lineWidth = .042; ctx.lineCap = 'round'; ctx.beginPath(); ctx.moveTo(-.385, -.12); ctx.bezierCurveTo(-.395, -.25, -.33, -.34, -.245, -.35); ctx.stroke();
+    ctx.restore();
+  }
+  if (fill < .999) { ctx.globalAlpha = 1 - fill; ctx.strokeStyle = PALE; ctx.lineWidth = .05; ctx.lineJoin = 'round'; ctx.scale(.95, .95); ctx.stroke(HEART); }
+  ctx.restore();
+}
+// the stretchy strand between two hearts while they pull apart
+function strand(a, b, k) {
+  if (k <= 0) return;
+  const dx = b.x - a.x, dy = b.y - a.y, L = Math.hypot(dx, dy); if (L < 4) return;
+  const nx = -dy / L, ny = dx / L, ra = a.w * .3, rb = b.w * .3, m = Math.min(ra, rb) * k, cx = (a.x + b.x) / 2, cy = (a.y + b.y) / 2;
+  ctx.fillStyle = '#e63c1b'; ctx.beginPath(); ctx.moveTo(a.x + nx * ra, a.y + ny * ra);
+  ctx.quadraticCurveTo(cx + nx * (m * 2 - (ra + rb) / 2), cy + ny * (m * 2 - (ra + rb) / 2), b.x + nx * rb, b.y + ny * rb); ctx.lineTo(b.x - nx * rb, b.y - ny * rb);
+  ctx.quadraticCurveTo(cx - nx * (m * 2 - (ra + rb) / 2), cy - ny * (m * 2 - (ra + rb) / 2), a.x - nx * ra, a.y - ny * ra); ctx.fill();
+}
+function hearts(t, z, bx, by) {
+  const q = pull(prog(t, T.pull, 1.05)), tilt = TILT(t), sx = pose(t, p => p.sx), sy = pose(t, p => p.sy);
+  const at = (x, y) => { x *= lerp(1, sx, .7); y *= sy; return [bx + (x * Math.cos(tilt) - y * Math.sin(tilt)) * z, by + (x * Math.sin(tilt) + y * Math.cos(tilt)) * z]; };
+  const bm = beat(MID, t), bs = beat(SIDE, t - 0), bs2 = beat(SIDE, t - .06);
+  const chosen = track(t, [[T.pick, 0], [T.pick + .35, 1, 'b'], [10, 1]]);
+  const sp = prog(t, T.split, .75), big = lerp(900, 860, prog(t, 0, 1.2));
+  // the split: middle goes up, the other two drop out of it
+  const mk = back(prog(t, T.split, .62));
+  const near = { x: 540, y: lerp(1150, 905, mk), w: lerp(big, 480, mk) };
+  const home = at(0, -52);
+  const mid = { x: lerp(near.x, home[0], q), y: lerp(near.y, home[1], q), w: Math.exp(lerp(Math.log(near.w), Math.log(222 * (1 + .1 * chosen) * z), q)) };
+  const side = [-1, 1].map((s, i) => {
+    const k = back(prog(t, T.split + .03 + i * .06, .66)), h = at(s * 178, 58);
+    const n = { x: lerp(540 + s * 120, 540 + s * 250, k), y: lerp(1150, 1420, k), w: lerp(420, 430, k) };
+    return { x: lerp(n.x, h[0], q), y: lerp(n.y, h[1], q), w: Math.exp(lerp(Math.log(n.w), Math.log(126 * (1 - .1 * chosen) * z), q)), s };
+  });
+  if (q > .5) { // vessels joining the three
+    ctx.save(); ctx.globalAlpha = clamp(q * 4 - 3); ctx.lineCap = 'round';
+    for (const s of side) {
+      const v = new Path2D(); v.moveTo(s.x, s.y); v.quadraticCurveTo(lerp(s.x, mid.x, .55), s.y + 74 * z, mid.x + s.s * 6, mid.y + mid.w * .4);
+      ctx.strokeStyle = '#1f0c26'; ctx.lineWidth = 21 * z; ctx.stroke(v); ctx.strokeStyle = '#7a3a4f'; ctx.lineWidth = 10 * z; ctx.stroke(v);
+      const last = SIDE.filter(b => b <= t).at(-1), d = (t - last) / .4;
+      if (d >= 0 && d < 1) { ctx.strokeStyle = ACC; ctx.lineWidth = 11 * z; ctx.setLineDash([34 * z, 900]); ctx.lineDashOffset = -d * 215 * z; ctx.globalAlpha = clamp(q * 4 - 3) * Math.sin(d * Math.PI); ctx.stroke(v); ctx.setLineDash([]); ctx.globalAlpha = clamp(q * 4 - 3); }
+    }
+    ctx.restore();
+  }
+  if (t > T.split && t < T.split + .8) for (const s of side) strand(mid, s, 1 - prog(t, T.split + .02, .42) * 1.25);
+  const amp = lerp(.075, .12, q);
+  const show = t >= T.split;
+  if (show) side.forEach((s, i) => heart(s.x, s.y, s.w * (1 + amp * 1.15 * (i ? bs2 : bs)), 1, tilt + s.s * lerp(.16, .3, q), t));
+  // when it stops, it stops: no pulse, no drift, a hair smaller
+  const f = level(t), dead = 1 - f;
+  heart(mid.x, mid.y, mid.w * (1 + amp * bm * f) * (1 - .035 * dead), f, tilt, t);
+}
+
+/* ---------- words ---------- */
+const box = document.getElementById('text');
+const LINES = [
+  { id: 'a', cls: 'pale', words: ['An', 'octopus', 'has'], w: 900, top: 220 },
+  { id: 'b', cls: 'pale', words: ['three', 'hearts,'], w: 900, top: 356 },
+  { id: 'c', cls: 'ink', words: ['and', 'one', 'of', 'them'], w: 900, top: 150 },
+  { id: 'd', cls: 'ink', words: ['stops'], w: 900, top: 256, raw: true },
+  { id: 'e', cls: 'ink', words: ['every', 'time', 'it', 'swims.'], w: 900, top: 658 },
+];
+const L = {};
+function setType() {
+  for (const l of LINES) {
+    const el = document.createElement('div'); el.className = 'line ' + l.cls; el.style.fontSize = '100px'; el.style.top = l.top + 'px';
+    l.ws = l.words.map((w, i) => {
+      if (i) el.append(' ');
+      const s = document.createElement('span'); s.className = 'w';
+      if (w === 'swims.') { l.wave = [...w].map(ch => { const c = document.createElement('span'); c.className = 'c'; c.textContent = ch; s.append(c); return c; }); el.append(s); }
+      else if (l.raw) { s.textContent = w; el.append(s); }
+      else { const m = document.createElement('span'); m.className = 'm'; s.textContent = w; m.append(s); el.append(m); }
+      return s;
+    });
+    box.append(el); el.style.fontSize = (100 * l.w / el.offsetWidth).toFixed(2) + 'px'; l.el = el; L[l.id] = l;
+  }
+}
+const rise = (el, t, a, b = 99, d = .5) => { // comes up fast and settles, leaves by speeding up
+  const i = out5(prog(t, a, d)), o = in3(prog(t, b, .22));
+  el.style.transform = `translateY(${((1 - i) * 125 - o * 125).toFixed(2)}%)`; el.style.visibility = t < a || o >= 1 ? 'hidden' : 'visible';
+};
+function words(t) {
+  L.a.ws.forEach((w, i) => rise(w, t, -.2 + i * .1, T.pull - .28 + i * .03));
+  L.b.ws.forEach((w, i) => rise(w, t, T.split + .02 + i * .1, T.pull - .22 + i * .03));
+  L.c.ws.forEach((w, i) => rise(w, t, 3.62 + i * .07));
+  // "stops" comes in at full speed and brakes dead, on the same instant the heart does
+  const land = T.swim1 + .3, k = prog(t, land - .3, .3), s = L.d.ws[0], lean = t < land ? -17 : -17 * (1 - out3(prog(t, land, .16)));
+  s.style.visibility = k <= 0 ? 'hidden' : 'visible'; s.style.transformOrigin = '50% 82%';
+  s.style.transform = `translateX(${(-1250 * (1 - k) ** 1.35).toFixed(2)}px) skewX(${lean.toFixed(2)}deg)`;
+  [T.wake, T.wake + .09, T.swim2 + .04].forEach((a, i) => rise(L.e.ws[i], t, a));
+  // "swims." rides in on a wave that calms down enough to read
+  L.e.wave.forEach((c, i) => {
+    const a = T.swim2 + .1 + i * .045, k = out3(prog(t, a, .55)), amp = lerp(26, 6, out3(prog(t, a, 1.3)));
+    const y = (1 - k) * 34 + Math.sin(t * 5 - i * .85) * amp * k, r = Math.cos(t * 5 - i * .85) * amp * .28 * k;
+    c.style.opacity = clamp((t - a) / .12); c.style.transform = `translateY(${y.toFixed(2)}px) rotate(${r.toFixed(2)}deg)`;
+  });
+}
+
+/* ---------- one frame ---------- */
+function draw(t) {
+  t = clamp(t, 0, FILM.seconds);
+  const z = Z(t), bx = 540 + Math.sin(t * 1.3) * 7 * pull(prog(t, T.pull, 1.05)), by = BY(t);
+  ctx.setTransform(1, 0, 0, 1, 0, 0); ctx.globalAlpha = 1; ctx.clearRect(0, 0, W, H);
+  sea(t, z, by);
+  octopus(t, z, bx, by);
+  hearts(t, z, bx, by);
+  // big soft bubbles close to the lens, only once it is swimming
+  const s = swum(t); if (s > 0) for (const n of NEAR) {
+    const y = wrap(n.y + s * n.d, 3200) - 300; if (s * n.d < 900 && y < s * n.d - 300 === false) continue;
+    if (y < 860) continue;                                             // never over the words
+    const g = ctx.createRadialGradient(n.x, y, n.r * .4, n.x, y, n.r); g.addColorStop(0, 'rgba(240,248,243,.16)'); g.addColorStop(.82, 'rgba(240,248,243,.5)'); g.addColorStop(1, 'rgba(240,248,243,0)');
+    ctx.fillStyle = g; ctx.globalAlpha = clamp((y - 860) / 160); ctx.beginPath(); ctx.arc(n.x, y, n.r, 0, TAU); ctx.fill(); ctx.globalAlpha = 1;
+  }
+  // grain
+  const f = Math.floor(t * 30 + 1e-6); ctx.save(); ctx.globalCompositeOperation = 'overlay'; ctx.globalAlpha = .07; ctx.translate(-(f * 97 % 256), -(f * 61 % 256)); ctx.fillStyle = ctx.createPattern(grain, 'repeat'); ctx.fillRect(0, 0, W + 256, H + 256); ctx.restore();
+  words(t);
+}
+
+/* ---------- start ---------- */
+const stage = document.getElementById('stage'), still = location.search.includes('still');
+function fit() { const k = still ? 1 : Math.min(innerWidth / W, innerHeight / H); stage.style.transform = still ? 'none' : `translate(${(innerWidth - W * k) / 2}px,${(innerHeight - H * k) / 2}px) scale(${k})`; }
+addEventListener('resize', fit); fit();
+Promise.all([document.fonts.load('800 100px Inter'), document.fonts.load('700 100px Inter')]).then(() => {
+  setType(); draw(0); window.seek = still ? t => { draw(t); return new Promise(r => requestAnimationFrame(() => r())); } : draw;
+  if (!still) { const t0 = performance.now(); const loop = n => { draw(((n - t0) / 1000 + FILM.seconds) % FILM.seconds); requestAnimationFrame(loop); }; requestAnimationFrame(loop); }
+});
+</script>
+</body>
+</html>

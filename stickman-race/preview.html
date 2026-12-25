@@ -1,0 +1,54 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1"/>
+<title>One More Tire · Cut room</title>
+<style>
+*{box-sizing:border-box}body{margin:0;color:#f7f6f3;font:18px/1.38 -apple-system,BlinkMacSystemFont,system-ui,sans-serif;min-height:100vh;background:#101113;display:grid;place-items:center}
+main{width:min(1520px,98vw);display:grid;grid-template-columns:clamp(310px,45vh,500px) 1fr;gap:5vw;align-items:center;padding:24px 38px}#hero{border-radius:18px;display:block;width:100%;box-shadow:0 1px 0 #616575,0 15px 44px #0006}h1{font-size:clamp(39px,4.1vw,80px);letter-spacing:-.058em;margin:12px 0 30px;font-weight:720;line-height:1.1}h2{font-size:16px;letter-spacing:.14em;text-transform:uppercase;color:#bcd4f7;display:flex;align-items:center;font-weight:600}
+h2 i{display:inline-block;width:17px;height:17px;background:#acf1c9;border-radius:100%;box-shadow:0 0 0 6px #a2f9cb15;margin:0 14px 0 6px}
+button,.btn{border:none;cursor:pointer;font:600 20px -apple-system,system-ui;border-radius:12px;padding:14px 24px;background:#25272e;color:white}button:focus-visible,.btn:focus-within{outline:3px solid #99c4ff}button:hover,.btn:hover{background:#373a43}button.selected{background:#e6efff;color:#101727}
+.row{display:flex;align-items:center;gap:12px;flex-wrap:wrap}.track{margin-top:32px;display:flex;gap:14px;align-items:stretch;flex-wrap:wrap;min-height:clamp(198px,18vw,296px)}
+.track button{background:#1c1e24;padding:0 0 12px;overflow:hidden;font-size:17px;font-weight:500;color:#c9cfd9;flex:0 0 calc((100% - 56px)/5);align-self:flex-start}
+.track button.active{color:white;box-shadow:0 0 0 3px #a9ccff;background:#28344c}
+.track canvas{display:block;width:100%;height:auto;margin-bottom:12px}
+#play{min-width:120px;background:#a7d4ff;color:#111a27}#bar{min-width:110px;flex:1;accent-color:#93c7ff}#clock{font-size:18px;font-variant-numeric:tabular-nums;color:#d1d4de}.deck{min-width:0}.bottom{border-top:1px solid #373a40;padding-top:26px;margin-top:25px}.btn{margin-left:auto;font-size:16px;color:#c8cbda}
+footer{font-size:15px;line-height:1.5;color:#a6adbb;margin-top:18px}#file{position:absolute;width:1px;height:1px;opacity:0}
+@media(max-width:1050px){main{grid-template-columns:1fr;width:min(760px,100%);padding:20px;gap:12px}#hero{width:min(64vw,34vh);margin:auto}.track{min-height:auto;gap:7px}.track button{font-size:12px;flex:0 0 calc((100% - 28px)/5)}button,.btn{font-size:15px;padding:10px 12px}.btn{margin-left:0}h2{font-size:12px}h1{font-size:33px;margin-bottom:12px}#clock{font-size:14px}}
+</style></head>
+<body><main><canvas id="hero" width="1080" height="1920" aria-label="Current shot"></canvas><section class="deck">
+<h2><i></i>Stickman race &nbsp; / &nbsp; Storyboard</h2>
+<h1>One More Tire</h1>
+<div class="row"><button id="first">First cut</button><button id="final">Final cut</button>
+<label class="btn">Open cuts.json<input id="file" type="file" accept=".json"></label></div>
+<div class="track" id="shots"></div>
+<div class="row bottom"><button id="play">▶ Play</button><input id="bar" type="range" aria-label="Time" min="0" value="0" step="1"><span id="clock"></span></div>
+<footer id="msg">Silent preview. Click a shot to jump to it. Use the arrow keys to step through frames.<br>Load a custom cuts.json to preview a new edit. The MP4 export includes sound.</footer>
+</section></main>
+<script src="race.js"></script><script src="timeline.js"></script><script>
+const $=id=>document.getElementById(id), hero=$('hero').getContext('2d',{alpha:false});
+let cuts=defaults,track=[],starts=[],index=0,running=false,zero=0,selected='final';
+function pause(){running=false;$('play').textContent='▶ Play'}
+function show(i){
+ index=Math.max(0,Math.min(track.length-1,Math.round(i)));race(hero,track[index]/30);
+ $('clock').textContent=(index/30).toFixed(2)+' / '+(track.length/30).toFixed(2)+' s';
+ $('bar').value=index;[...$('shots').children].forEach((b,j)=>b.classList.toggle('active',index>=starts[j]&&index<(starts[j+1]??track.length)))
+}
+function choose(key){
+ pause();selected=key;track=orderFrames(cuts[key]);starts=[];$('shots').replaceChildren();$('bar').max=track.length-1;
+ for(let k of ['first','final']){$(k).classList.toggle('selected',key===k);$(k).setAttribute('aria-pressed',key===k)}
+ let at=0;
+ for(let id of cuts[key]){
+ const [start,end,title,sample]=shots[id],el=document.createElement('button'),cv=document.createElement('canvas'),pos=at;
+ starts.push(pos);at+=end-start;cv.width=324;cv.height=576;race(cv.getContext('2d'),sample/30);
+ el.append(cv,document.createTextNode(title));el.onclick=()=>{pause();show(pos)};$('shots').append(el)
+ }
+ show(0)
+}
+function tick(t){if(running){show((t-zero)*.03);if(index===track.length-1)pause();else requestAnimationFrame(tick)}}
+$('play').onclick=()=>{if(running)return pause();if(index===track.length-1)show(0);zero=performance.now()-index/.03;running=true;$('play').textContent='Pause';requestAnimationFrame(tick)};
+for(let k of ['first','final'])$(k).onclick=()=>choose(k);
+$('bar').oninput=e=>{pause();show(+e.target.value)};
+document.addEventListener('keydown',e=>{if(['ArrowLeft','ArrowRight'].includes(e.code)){e.preventDefault();pause();show(index+(e.code==='ArrowLeft'?-1:1))}});
+$('file').onchange=async e=>{let f=e.target.files[0];if(!f)return;try{if(f.size>8192)throw Error();let c=JSON.parse(await f.text());orderFrames(c.first);orderFrames(c.final);cuts=c;choose(selected);$('msg').textContent='Loaded '+f.name+'  •  Silent preview. The MP4 export includes sound.'}catch{$('msg').textContent='Use a small JSON file containing first and final arrays with existing shot names.'}finally{e.target.value=''}};
+choose('final')
+</script></body></html>

@@ -1,0 +1,15 @@
+{
+  "name": "viral-videos",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Make 12-second motion graphics videos in code",
+  "type": "module",
+  "engines": { "node": ">=20" },
+  "scripts": {
+    "play": "node film.mjs play",
+    "check": "node film.mjs check",
+    "movie": "node film.mjs export index.html movie",
+    "vertical": "node film.mjs export vertical.html vertical"
+  },
+  "dependencies": { "playwright-core": "1.56.1" }
+}

@@ -1,0 +1,879 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Switch</title>
+<style>
+  html, body { margin: 0; height: 100%; background: #000; overflow: hidden; }
+  canvas {
+    display: block; position: absolute; inset: 0; margin: auto;
+    width: min(100vw, calc(100vh * 16 / 9)); height: auto; aspect-ratio: 16 / 9;
+  }
+</style>
+</head>
+<body>
+<script type="module">
+import * as THREE from '../../three.module.js';
+
+/* ------------------------------------------------------------------ *
+ *  One take, 12 s. Units are millimetres. x right, y up, z to viewer. *
+ *  Every frame is a pure function of time.                            *
+ *                                                                     *
+ *  Each frame is the average of N renders, with the camera moved over *
+ *  a lens disc, the time moved over the shutter, and the light moved  *
+ *  over its area. That gives real depth of field, motion blur, soft   *
+ *  shadows and antialiasing together.                                 *
+ *  Optional: index.html?q=32 sets N for seek().                       *
+ * ------------------------------------------------------------------ */
+
+const W = 1920, H = 1080, DURATION = 12, FOV = 28;
+const TAU = Math.PI * 2, DEG = Math.PI / 180, GOLDEN = 2.399963229728653;
+
+const clamp = (x, a, b) => Math.min(b, Math.max(a, x));
+const lerp = (a, b, k) => a + (b - a) * k;
+const sstep = (a, b, x) => { const k = clamp((x - a) / (b - a), 0, 1); return k * k * (3 - 2 * k); };
+const fract = x => x - Math.floor(x);
+
+/* ---------- renderer ---------- */
+const renderer = new THREE.WebGLRenderer({
+  antialias: false, alpha: false, preserveDrawingBuffer: true, powerPreference: 'high-performance'
+});
+renderer.setPixelRatio(1);
+renderer.setSize(W, H, false);
+renderer.toneMapping = THREE.NoToneMapping;          // tone mapping happens in the final pass
+renderer.setClearColor(0x000000, 0);
+renderer.shadowMap.enabled = true;
+renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+document.body.appendChild(renderer.domElement);
+const gl = renderer.getContext();
+const MAX_ANISO = Math.min(8, renderer.capabilities.getMaxAnisotropy());
+
+const softwareGL = (() => {
+  const ext = gl.getExtension('WEBGL_debug_renderer_info');
+  const name = String(ext ? gl.getParameter(ext.UNMASKED_RENDERER_WEBGL) : gl.getParameter(gl.RENDERER));
+  return /swiftshader|llvmpipe|software|basic render/i.test(name);
+})();
+const qParam = parseInt(new URLSearchParams(location.search).get('q'), 10);
+const SEEK_SAMPLES = qParam > 0 ? Math.min(qParam, 128) : (softwareGL ? 6 : 24);
+
+const scene = new THREE.Scene();
+const camera = new THREE.PerspectiveCamera(FOV, W / H, 0.02, 7000);
+
+/* ------------------------------------------------------------------ *
+ *  Procedural textures                                                *
+ * ------------------------------------------------------------------ */
+function hash(x, y, s) {
+  let h = Math.imul(x, 374761393) ^ Math.imul(y, 668265263) ^ Math.imul(s, 1274126177);
+  h = Math.imul(h ^ (h >>> 13), 1103515245);
+  h = Math.imul(h ^ (h >>> 15), 2246822519);
+  return ((h ^ (h >>> 16)) >>> 0) / 4294967296;
+}
+// value noise that tiles every px, py cells
+function vnoise(x, y, px, py, s) {
+  const xi = Math.floor(x), yi = Math.floor(y);
+  let fx = x - xi, fy = y - yi;
+  fx = fx * fx * (3 - 2 * fx); fy = fy * fy * (3 - 2 * fy);
+  const x0 = ((xi % px) + px) % px, x1 = (x0 + 1) % px;
+  const y0 = ((yi % py) + py) % py, y1 = (y0 + 1) % py;
+  const a = hash(x0, y0, s), b = hash(x1, y0, s), c = hash(x0, y1, s), d = hash(x1, y1, s);
+  return (a + (b - a) * fx) * (1 - fy) + (c + (d - c) * fx) * fy;
+}
+function makeTexture(w, h, fn, wrap = THREE.RepeatWrapping, srgb = false) {
+  const data = new Uint8Array(w * h * 4), px = [0, 0, 0, 255];
+  for (let y = 0, o = 0; y < h; y++) for (let x = 0; x < w; x++, o += 4) {
+    px[3] = 255;
+    fn((x + 0.5) / w, (y + 0.5) / h, px);
+    data[o] = clamp(px[0], 0, 255); data[o + 1] = clamp(px[1], 0, 255);
+    data[o + 2] = clamp(px[2], 0, 255); data[o + 3] = clamp(px[3], 0, 255);
+  }
+  const t = new THREE.DataTexture(data, w, h, THREE.RGBAFormat, THREE.UnsignedByteType);
+  t.wrapS = t.wrapT = wrap;
+  t.magFilter = THREE.LinearFilter;
+  t.minFilter = THREE.LinearMipmapLinearFilter;
+  t.generateMipmaps = true;
+  t.anisotropy = MAX_ANISO;
+  if (srgb) t.colorSpace = THREE.SRGBColorSpace;
+  t.needsUpdate = true;
+  return t;
+}
+
+// drawn steel: long scratches that run along the wire (u = along, v = around)
+const wireTex = makeTexture(256, 1024, (u, v, p) => {
+  const n = 0.42 * vnoise(u * 4, v * 170, 4, 170, 1)
+          + 0.33 * vnoise(u * 3, v * 74, 3, 74, 2)
+          + 0.25 * vnoise(u * 2, v * 29, 2, 29, 3);
+  p[0] = n * 255; p[1] = (0.5 + 0.5 * n) * 255; p[2] = 0;
+});
+// fine moulded plastic grain
+const grainTex = makeTexture(256, 256, (u, v, p) => {
+  const n = 0.6 * vnoise(u * 96, v * 96, 96, 96, 4) + 0.4 * vnoise(u * 41, v * 41, 41, 41, 5);
+  p[0] = p[1] = p[2] = n * 255;
+});
+// dark walnut, grain along u
+const woodTex = makeTexture(2048, 1024, (u, v, p) => {
+  const warp = vnoise(u * 3, v * 4, 64, 64, 6) + 0.3 * vnoise(u * 9, v * 11, 64, 64, 7);
+  const rings = 0.5 + 0.5 * Math.sin((v * 13 + warp * 2.3) * TAU);
+  const fibre = vnoise(u * 38, v * 420, 512, 512, 8);
+  const band = vnoise(u * 5, v * 58, 64, 64, 9);
+  const pore = vnoise(u * 90, v * 511, 512, 512, 10) > 0.8 ? 0.76 : 1;
+  const k = 0.42 * rings + 0.36 * fibre + 0.22 * band;
+  p[0] = lerp(50, 126, k) * pore; p[1] = lerp(31, 83, k) * pore; p[2] = lerp(22, 56, k) * pore;
+}, THREE.MirroredRepeatWrapping, true);
+woodTex.repeat.set(1.8, 1.52);
+
+/* ------------------------------------------------------------------ *
+ *  Studio lighting, baked into an environment map                     *
+ * ------------------------------------------------------------------ */
+const envTex = (() => {
+  const s = new THREE.Scene();
+  s.background = new THREE.Color(0.045, 0.05, 0.056);
+  const panel = (x, y, z, w, h, r, g, b, k) => {
+    const m = new THREE.Mesh(
+      new THREE.PlaneGeometry(w, h),
+      new THREE.MeshBasicMaterial({ color: new THREE.Color(r * k, g * k, b * k), side: THREE.DoubleSide })
+    );
+    m.position.set(x, y, z);
+    m.lookAt(0, 0, 0);
+    s.add(m);
+  };
+  panel(-5, 6, -4, 7, 4, 1, 0.90, 0.78, 9);          // key softbox, back left
+  panel(7, 2, 4, 0.9, 6, 0.86, 0.94, 1, 12);         // strip, front right
+  panel(1, 1.2, 9, 9, 2.2, 1, 0.97, 0.93, 1.2);      // low front fill
+  panel(0.01, 9, 1, 8, 8, 1, 0.98, 0.95, 1.6);       // overhead
+  panel(-8, 0.5, 3, 1.2, 5, 1, 0.46, 0.20, 8);       // amber edge
+  panel(3, 1.5, -9, 8, 0.8, 0.35, 0.75, 1, 5);       // cool horizon
+  panel(0.01, -8, 0, 14, 14, 1, 0.75, 0.6, 0.12);    // floor bounce
+  const pm = new THREE.PMREMGenerator(renderer);
+  const tex = pm.fromScene(s, 0, 0.1, 100).texture;
+  return tex;
+})();
+scene.environment = envTex;
+
+const keyLight = new THREE.DirectionalLight(new THREE.Color(1, 0.91, 0.80), 1);
+keyLight.castShadow = true;
+keyLight.shadow.mapSize.set(2048, 2048);
+Object.assign(keyLight.shadow.camera, { left: -300, right: 300, top: 270, bottom: -270, near: 80, far: 1150 });
+keyLight.shadow.camera.updateProjectionMatrix();
+keyLight.shadow.bias = -0.0004;
+keyLight.shadow.normalBias = 0.35;
+scene.add(keyLight, keyLight.target);
+const LIGHT_POS = new THREE.Vector3(-270, 430, -230);
+
+// the dark room behind the desk
+{
+  const g = new THREE.SphereGeometry(3000, 72, 48);
+  const p = g.attributes.position, col = new Float32Array(p.count * 3);
+  const glow = new THREE.Vector3(-0.55, 0.06, -0.83).normalize(), v = new THREE.Vector3();
+  for (let i = 0; i < p.count; i++) {
+    v.fromBufferAttribute(p, i).normalize();
+    const k = Math.pow(Math.max(0, v.dot(glow)), 7), w = Math.pow(Math.max(0, v.dot(glow)), 2);
+    col[i * 3] = 0.010 + 0.095 * k + 0.012 * w;
+    col[i * 3 + 1] = 0.012 + 0.150 * k + 0.018 * w;
+    col[i * 3 + 2] = 0.015 + 0.180 * k + 0.024 * w;
+  }
+  g.setAttribute('color', new THREE.BufferAttribute(col, 3));
+  scene.add(new THREE.Mesh(g, new THREE.MeshBasicMaterial({ vertexColors: true, side: THREE.BackSide })));
+}
+
+/* ------------------------------------------------------------------ *
+ *  Geometry helpers                                                   *
+ * ------------------------------------------------------------------ */
+// rounded rectangle; S segments per corner, E extra points per straight side
+function ringPoints(hx, hz, r, S, E) {
+  r = Math.max(0.0005, Math.min(r, hx - 0.0005, hz - 0.0005));
+  const cx = [1, -1, -1, 1], cz = [1, 1, -1, -1], corners = [];
+  for (let c = 0; c < 4; c++) {
+    const arc = [];
+    for (let i = 0; i <= S; i++) {
+      const a = (c + i / S) * Math.PI / 2;
+      arc.push([cx[c] * (hx - r) + r * Math.cos(a), cz[c] * (hz - r) + r * Math.sin(a)]);
+    }
+    corners.push(arc);
+  }
+  const out = [];
+  for (let c = 0; c < 4; c++) {
+    out.push(...corners[c]);
+    const a = corners[c][S], b = corners[(c + 1) % 4][0];
+    for (let i = 1; i <= E; i++) out.push([lerp(a[0], b[0], i / (E + 1)), lerp(a[1], b[1], i / (E + 1))]);
+  }
+  return out;
+}
+// polyline of [inset, y, filletRadius] -> smooth list of [inset, y]
+function fillet(pts, seg = 5) {
+  const out = [];
+  pts.forEach((p, i) => {
+    const rad = p[2] || 0;
+    if (!rad || i === 0 || i === pts.length - 1) { out.push([p[0], p[1]]); return; }
+    const A = pts[i - 1], B = pts[i + 1];
+    const la = Math.hypot(A[0] - p[0], A[1] - p[1]), lb = Math.hypot(B[0] - p[0], B[1] - p[1]);
+    const ka = Math.min(rad / la, 0.5), kb = Math.min(rad / lb, 0.5);
+    const a = [lerp(p[0], A[0], ka), lerp(p[1], A[1], ka)], b = [lerp(p[0], B[0], kb), lerp(p[1], B[1], kb)];
+    for (let s = 0; s <= seg; s++) {
+      const t = s / seg, u = 1 - t;
+      out.push([u * u * a[0] + 2 * u * t * p[0] + t * t * b[0], u * u * a[1] + 2 * u * t * p[1] + t * t * b[1]]);
+    }
+  });
+  return out;
+}
+// stack rounded-rectangle rings along a profile; the profile runs up the outside, so faces point outward
+function loft(hx, hz, r, prof, o = {}) {
+  const S = o.S ?? 5, E = o.E ?? 1, pos = [], uv = [], col = [], idx = [];
+  const rFn = typeof r === 'function' ? r : inset => Math.max(r - inset, Math.min(r, 0.25));
+  const v = { x: 0, y: 0, z: 0 };
+  const push = (x, y, z, inset, j) => {
+    v.x = x; v.y = y; v.z = z;
+    if (o.deform) o.deform(v, inset, j);
+    pos.push(v.x, v.y, v.z);
+    uv.push(v.x / 8, (v.z + v.y) / 8);
+    if (o.color) { const c = o.color(y); col.push(c, c, c); }
+  };
+  let M = 0;
+  for (const [inset, y] of prof) {
+    const pts = ringPoints(hx - inset, hz - inset, rFn(inset, y), S, E);
+    M = pts.length;
+    pts.forEach((p, j) => push(p[0], y, p[1], inset, j));
+  }
+  for (let k = 0; k < prof.length - 1; k++) for (let j = 0; j < M; j++) {
+    const j1 = (j + 1) % M, a = k * M + j, b = k * M + j1, c = a + M, d = b + M;
+    idx.push(a, c, b, b, c, d);
+  }
+  if (o.close0) {
+    const c = pos.length / 3; push(0, prof[0][1], 0, 1e3, -1);
+    for (let j = 0; j < M; j++) idx.push(j, (j + 1) % M, c);
+  }
+  if (o.close1) {
+    const n = prof.length - 1, c = pos.length / 3; push(0, prof[n][1], 0, 1e3, -1);
+    for (let j = 0; j < M; j++) idx.push(n * M + j, c, n * M + (j + 1) % M);
+  }
+  const g = new THREE.BufferGeometry();
+  g.setAttribute('position', new THREE.Float32BufferAttribute(pos, 3));
+  g.setAttribute('uv', new THREE.Float32BufferAttribute(uv, 2));
+  if (o.color) g.setAttribute('color', new THREE.Float32BufferAttribute(col, 3));
+  g.setIndex(idx);
+  g.computeVertexNormals();
+  return g;
+}
+// closed block with softly rounded edges
+function block(hx, hz, y0, y1, r = 0.3, e = 0.15) {
+  const i = Math.min(hx, hz) * 0.6;
+  return loft(hx, hz, r, fillet([[i, y0], [0, y0, e], [0, y1, e], [i, y1]], 3), { S: 4, E: 0, close0: true, close1: true });
+}
+function merge(list) {
+  const names = Object.keys(list[0].attributes);
+  const total = list.reduce((n, g) => n + g.attributes.position.count, 0), out = new THREE.BufferGeometry(), idx = [];
+  for (const n of names) {
+    const size = list[0].attributes[n].itemSize, arr = new Float32Array(total * size);
+    let off = 0;
+    for (const g of list) { arr.set(g.attributes[n].array, off); off += g.attributes[n].array.length; }
+    out.setAttribute(n, new THREE.BufferAttribute(arr, size));
+  }
+  let base = 0;
+  for (const g of list) {
+    const ix = g.index.array;
+    for (let i = 0; i < ix.length; i++) idx.push(ix[i] + base);
+    base += g.attributes.position.count;
+  }
+  out.setIndex(idx);
+  return out;
+}
+const at = (g, x, y, z) => g.clone().translate(x, y, z);
+function add(parent, geo, mat, { cast = true, receive = true } = {}) {
+  const m = new THREE.Mesh(geo, mat);
+  m.castShadow = cast; m.receiveShadow = receive;
+  parent.add(m);
+  return m;
+}
+const std = o => new THREE.MeshStandardMaterial(o);
+
+/* ------------------------------------------------------------------ *
+ *  Keyboard                                                           *
+ * ------------------------------------------------------------------ */
+const U = 19.05, DESK = -15, CAP_Y = 5.6, TRAVEL = 3.8;
+const HERO = { x: 0.25 * U, z: 0.6 * U };          // home row, right index finger
+const wave = { uWave: { value: new THREE.Vector4(0, 20, 0, 0) }, uHero: { value: new THREE.Vector2(HERO.x, HERO.z) } };
+
+// keycap plastic; the vertex colour is baked occlusion, and the light under the keys uses it to reach the low sides
+function capMaterial(color) {
+  const m = std({ color, roughness: 0.56, metalness: 0, vertexColors: true, bumpMap: grainTex, bumpScale: 0.012 });
+  m.onBeforeCompile = s => {
+    s.uniforms.uWave = wave.uWave;
+    s.uniforms.uHero = wave.uHero;
+    s.vertexShader = 'varying vec3 vKb;\n' + s.vertexShader.replace('#include <begin_vertex>',
+      '#include <begin_vertex>\nvKb = ( modelMatrix * vec4( position, 1.0 ) ).xyz;');
+    s.fragmentShader = 'uniform vec4 uWave;\nuniform vec2 uHero;\nvarying vec3 vKb;\n' +
+      s.fragmentShader.replace('#include <emissivemap_fragment>', `#include <emissivemap_fragment>
+      {
+        float kd = length( vKb.xz - uHero );
+        float kr = ( kd - uWave.x ) / uWave.y;
+        float kg = exp( - kr * kr ) * uWave.z + exp( - kd * kd / 900.0 ) * uWave.w;
+        float low = max( 0.0, 1.0 - vColor.r );
+        totalEmissiveRadiance += vec3( 1.0, 0.33, 0.13 ) * kg * low * sqrt( low );
+      }`);
+  };
+  m.customProgramCacheKey = () => 'cap';
+  return m;
+}
+const capBone = capMaterial('#e7dfcf'), capSlate = capMaterial('#44535a'), capHero = capMaterial('#ff5430');
+
+const ROW_H = [9.6, 9.4, 8.5, 7.8, 8.0, 8.2], ROW_TILT = [10, 8, 5, 0, -4, -5];
+function capGeometry(wu, row, { hollow = false, space = false } = {}) {
+  const hx = (wu * U - 0.85) / 2, hz = (U - 0.85) / 2, h = ROW_H[row], tp = 2.7, tan = Math.tan(ROW_TILT[row] * DEG);
+  const outer = [[0, 0, 0.3], [0.2 * tp, 0.25 * h], [0.5 * tp, 0.55 * h], [tp, h, 1.3], [tp + 1.6, h]];
+  let prof = hollow ? fillet([[4.4, h - 1.7], [3.6, h - 1.7], [1.3, 0, 0.2], ...outer]) : fillet(outer);
+  for (const f of [0.45, 0.7, 0.95]) prof.push([tp + (hz - tp) * f, h]);
+  const rFn = (inset, y) => y > h * 0.98 ? Math.max(0.2, 2.6 - Math.max(0, inset - tp)) : 1.1 + 1.5 * y / h;
+  const tx = hx - tp, tz = hz - tp, floor = hollow ? 0.55 : 0.24;
+  return loft(hx, hz, rFn, prof, {
+    S: 5, E: 6, close0: hollow, close1: true,
+    color: y => lerp(floor, 1, sstep(0, h * 0.85, y)),
+    deform: v => {
+      const y = v.y, w = sstep(h - 2.2, h, y);
+      if (space) v.y -= w * 0.9 * Math.min(1, (v.z / tz) ** 2);
+      else v.y -= w * 0.75 * (1 - Math.min(1, (v.x / tx) ** 2));
+      v.y -= v.z * tan * (y / h);
+    }
+  });
+}
+
+const kb = new THREE.Group();
+scene.add(kb);
+const caseMat = std({ color: '#b9b2a6', metalness: 0.92, roughness: 0.4 });
+const plateMat = std({ color: '#1b1e20', metalness: 0.5, roughness: 0.6 });
+{
+  // a minus sign is a gap; the last unit of the top row is the knob
+  const rows = [
+    [1, -0.25, 1, 1, 1, 1, -0.25, 1, 1, 1, 1, -0.25, 1, 1, 1, 1, -0.25, 1],
+    [1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 2, 1],
+    [1.5, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1.5, 1],
+    [1.75, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 2.25, 1],
+    [2.25, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1.75, 1, 1],
+    [1.25, 1.25, 1.25, 6.25, 1, 1, 1, 1, 1, 1]
+  ];
+  const rowZ = [-2.6, -1.4, -0.4, 0.6, 1.6, 2.6].map(k => k * U);
+  const bone = [], slate = [], switches = [], cache = new Map(), sw = block(7.2, 7.2, 0, 6.3, 0.5, 0.3);
+  rows.forEach((row, r) => {
+    let x = 0;
+    row.forEach((w, i) => {
+      if (w < 0) { x -= w; return; }
+      const cx = (x + w / 2 - 8) * U, left = x;
+      x += w;
+      if (r === 3 && Math.abs(cx - HERO.x) < 0.1) return;      // this socket is empty until the switch arrives
+      const space = w > 6, key = w + '|' + r;
+      if (!cache.has(key)) cache.set(key, capGeometry(w, r, { space }));
+      const mod = !space && (w > 1 || r === 5 || left >= 14.99 || (r === 0 && (left < 0.5 || left >= 14 || (left > 5.4 && left < 9.4))));
+      (mod ? slate : bone).push(at(cache.get(key), cx, CAP_Y, rowZ[r]));
+      switches.push(at(sw, cx, 0, rowZ[r]));
+    });
+  });
+  add(kb, merge(bone), capBone);
+  add(kb, merge(slate), capSlate);
+  add(kb, merge(switches), std({ color: '#15181a', roughness: 0.5 }), { cast: false });
+
+  // machined case: up the outside, over the rim, down to the plate
+  add(kb, loft(160, 66.6, 9, fillet([[12, -13], [4, -13], [0, -9, 3], [0, 7, 1.6], [6.6, 7, 1], [7.4, -1]]),
+    { S: 8, E: 2, close0: true }), caseMat);
+  const plate = new THREE.PlaneGeometry(306, 119.5).rotateX(-Math.PI / 2);
+  add(kb, plate, plateMat);
+  const hole = add(kb, new THREE.PlaneGeometry(14.2, 14.2).rotateX(-Math.PI / 2),
+    new THREE.MeshBasicMaterial({ color: 0x010101 }), { cast: false, receive: false });
+  hole.position.set(HERO.x, 0.06, HERO.z);
+
+  // volume knob
+  const knob = loft(8.6, 8.6, i => 8.6 - i, fillet([[4, 1], [0, 1, 0.3], [0, 15.5, 0.7], [1.4, 15.5, 0.3], [1.9, 15.1], [5, 15.0], [8, 15.0]], 4), {
+    S: 24, E: 0, close0: true, close1: true,
+    deform: (v, inset, j) => { if (inset < 0.05 && v.y > 2 && j % 2) { v.x *= 0.972; v.z *= 0.972; } }
+  });
+  add(kb, at(knob, 7.5 * U, 0, rowZ[0]), std({ color: '#c9c2b6', metalness: 1, roughness: 0.3 }));
+}
+// light that runs across the plate after the press
+const glowMat = new THREE.ShaderMaterial({
+  uniforms: wave, transparent: true, depthWrite: false, blending: THREE.AdditiveBlending,
+  vertexShader: 'varying vec3 vP;\nvoid main() { vec4 w = modelMatrix * vec4( position, 1.0 ); vP = w.xyz; gl_Position = projectionMatrix * viewMatrix * w; }',
+  fragmentShader: `uniform vec4 uWave; uniform vec2 uHero; varying vec3 vP;
+    void main() {
+      float d = length( vP.xz - uHero ), r = ( d - uWave.x ) / uWave.y;
+      float g = exp( - r * r ) * uWave.z + exp( - d * d / 900.0 ) * uWave.w;
+      gl_FragColor = vec4( vec3( 1.0, 0.33, 0.13 ) * g, 1.0 );
+    }`
+});
+const glowPlane = add(kb, new THREE.PlaneGeometry(305, 118).rotateX(-Math.PI / 2), glowMat, { cast: false, receive: false });
+glowPlane.position.y = 0.12;
+
+/* ------------------------------------------------------------------ *
+ *  Desk and props                                                     *
+ * ------------------------------------------------------------------ */
+{
+  const desk = add(scene, new THREE.BoxGeometry(1800, 30, 760), std({ map: woodTex, roughness: 0.5 }), { cast: false });
+  desk.position.set(0, DESK - 15, -50);
+
+  // soft contact shadows
+  const blob = (hw, hd, x, z, ry, pad, k) => {
+    const X = hw + pad, Z = hd + pad;
+    const tex = makeTexture(128, 128, (u, v, p) => {
+      const dx = Math.max(0, Math.abs(u * 2 - 1) * X - hw + 4), dz = Math.max(0, Math.abs(v * 2 - 1) * Z - hd + 4);
+      const f = 1 - clamp(Math.hypot(dx, dz) / (pad + 3), 0, 1);
+      p[0] = p[1] = p[2] = 0; p[3] = 255 * k * f * f * (0.4 + 0.6 * f);
+    }, THREE.ClampToEdgeWrapping);
+    const m = add(scene, new THREE.PlaneGeometry(X * 2, Z * 2).rotateX(-Math.PI / 2),
+      new THREE.MeshBasicMaterial({ map: tex, transparent: true, depthWrite: false }), { cast: false, receive: false });
+    m.position.set(x, DESK + 0.15, z); m.rotation.y = ry; m.renderOrder = -1;
+  };
+  blob(160, 66.6, 0, 0, 0, 34, 0.9);
+  blob(36, 36, 205, -150, 0, 26, 0.85);
+  blob(70, 100, -275, -40, 0.2, 18, 0.85);
+
+  // cup
+  const mug = new THREE.Group();
+  mug.position.set(205, DESK, -150); mug.rotation.y = -0.5;
+  scene.add(mug);
+  const clay = std({ color: '#d5cbb9', roughness: 0.42 });
+  add(mug, loft(40, 40, i => 40 - i, fillet([[12, 0.4], [6, 0.4, 2], [0, 12, 8], [0, 88, 1.5], [3.4, 88, 1.5], [3.6, 12]]),
+    { S: 16, E: 0, close0: true }), clay);
+  add(mug, new THREE.TorusGeometry(21, 4.6, 16, 48, Math.PI).rotateZ(-Math.PI / 2).translate(38, 46, 0), clay);
+  add(mug, new THREE.CircleGeometry(36.6, 64).rotateX(-Math.PI / 2).translate(0, 72, 0), std({ color: '#1c0d06', roughness: 0.08 }), { cast: false });
+
+  // notebook and pencil
+  const book = new THREE.Group();
+  book.position.set(-275, DESK, -40); book.rotation.y = 0.2;
+  scene.add(book);
+  const cover = std({ color: '#2c3a3a', roughness: 0.75, bumpMap: grainTex, bumpScale: 0.05 });
+  add(book, block(70, 100, 0.2, 1.8, 5, 0.5), cover);
+  add(book, block(68.4, 98.4, 1.8, 11, 4, 0.1), std({ color: '#d9d0bd', roughness: 0.9 }));
+  add(book, block(70, 100, 11, 12.6, 5, 0.5), cover);
+  const pencil = new THREE.Group();
+  pencil.position.set(14, 15.6, 4); pencil.rotation.y = -0.5;
+  book.add(pencil);
+  add(pencil, new THREE.CylinderGeometry(3.4, 3.4, 140, 6).rotateX(Math.PI / 2), std({ color: '#1b1d1f', roughness: 0.4, flatShading: true }));
+  add(pencil, new THREE.ConeGeometry(3.3, 13, 24).rotateX(Math.PI / 2).translate(0, 0, 76.5), std({ color: '#c79a68', roughness: 0.8 }));
+
+  // coiled cable: the spring again, at desk scale
+  const Y = DESK + 2.3;
+  const axis = new THREE.CatmullRomCurve3([
+    [40, -7, -64], [40, -9, -92], [15, Y, -122], [-50, Y, -140], [-125, Y, -150], [-190, Y, -185], [-230, Y, -260], [-250, Y, -400]
+  ].map(p => new THREE.Vector3(...p)));
+  class Coil extends THREE.Curve {
+    getPoint(t, target = new THREE.Vector3()) {
+      const a = 2 / 7, b = 4 / 7, p = axis.getPoint(t);
+      const rho = 7 * sstep(a, a + 0.05, t) * (1 - sstep(b - 0.05, b, t));
+      const ph = TAU * 26 * clamp((t - a) / (b - a), 0, 1);
+      const q0 = axis.getPoint(Math.max(0, t - 0.004)), q1 = axis.getPoint(Math.min(1, t + 0.004));
+      let nx = -(q1.z - q0.z), nz = q1.x - q0.x;
+      const l = Math.hypot(nx, nz) || 1; nx /= l; nz /= l;
+      return target.set(p.x + nx * rho * Math.sin(ph), p.y + rho * (1 - Math.cos(ph)), p.z + nz * rho * Math.sin(ph));
+    }
+  }
+  const coil = new Coil();
+  coil.arcLengthDivisions = 4000;
+  add(scene, new THREE.TubeGeometry(coil, 1800, 2.1, 9, false), std({ color: '#39474c', roughness: 0.6 }));
+  add(scene, new THREE.CylinderGeometry(4, 4, 18, 32).rotateX(Math.PI / 2).translate(40, -7, -74), std({ color: '#c9c2b6', metalness: 1, roughness: 0.3 }));
+}
+
+/* ------------------------------------------------------------------ *
+ *  The switch. Local origin is on the plate, on the spring's axis.    *
+ * ------------------------------------------------------------------ */
+const hero = new THREE.Group(), inner = new THREE.Group(), stem = new THREE.Group();
+scene.add(hero);
+hero.add(inner);
+inner.add(stem);
+
+const steel = std({ color: '#dedbd6', metalness: 1, roughness: 0.36, roughnessMap: wireTex, bumpMap: wireTex, bumpScale: 0.0008, envMap: envTex });
+const brass = std({ color: '#e0a84a', metalness: 1, roughness: 0.28 });
+const coral = std({ color: '#ff4a28', roughness: 0.34 });
+
+// spring
+const SR = 2.4, WR = 0.21, TURNS = 9, S_Y0 = -4 + WR, S_LEN = 8.5, DEAD = 0.46;
+const pitchOf = L => (L - 2 * DEAD) / (TURNS - 2);
+const wireY = (s, L) => S_Y0 + (s < 1 ? DEAD * s : s > TURNS - 1 ? L - DEAD * (TURNS - s) : DEAD + pitchOf(L) * (s - 1));
+let springPhase = 0, springP = NaN;
+const SN = 144 * TURNS, SM = 28;
+const springGeo = new THREE.BufferGeometry();
+{
+  const n = (SN + 1) * (SM + 1), uv = new Float32Array(n * 2), idx = [];
+  for (let i = 0, o = 0; i <= SN; i++) for (let j = 0; j <= SM; j++) { uv[o++] = i / SN * TURNS * 5; uv[o++] = j / SM; }
+  for (let i = 0; i < SN; i++) for (let j = 0; j < SM; j++) {
+    const a = i * (SM + 1) + j, b = a + 1, c = a + SM + 1, d = c + 1;
+    idx.push(a, b, c, b, d, c);
+  }
+  springGeo.setAttribute('position', new THREE.BufferAttribute(new Float32Array(n * 3), 3).setUsage(THREE.DynamicDrawUsage));
+  springGeo.setAttribute('normal', new THREE.BufferAttribute(new Float32Array(n * 3), 3).setUsage(THREE.DynamicDrawUsage));
+  springGeo.setAttribute('uv', new THREE.BufferAttribute(uv, 2));
+  springGeo.setIndex(idx);
+}
+const ringCos = [], ringSin = [];
+for (let j = 0; j <= SM; j++) { ringCos.push(Math.cos(j / SM * TAU)); ringSin.push(Math.sin(j / SM * TAU)); }
+function updateSpring(press) {
+  if (Math.abs(press - springP) < 1e-6) return;
+  springP = press;
+  const L = S_LEN - press, P = springGeo.attributes.position.array, N = springGeo.attributes.normal.array;
+  for (let i = 0, o = 0; i <= SN; i++) {
+    const s = i / SN * TURNS, a = s * TAU + springPhase, c = Math.cos(a), sn = Math.sin(a), y = wireY(s, L);
+    const slope = (s < 1 || s > TURNS - 1 ? DEAD : pitchOf(L)) / TAU, il = 1 / Math.hypot(SR, slope);
+    // radial e = (c, 0, sn); tangent T = (-sn R, slope, c R) / |.|; binormal B = T x e
+    const Tx = -sn * SR * il, Ty = slope * il, Tz = c * SR * il;
+    const Bx = Ty * sn, By = Tz * c - Tx * sn, Bz = -Ty * c;
+    for (let j = 0; j <= SM; j++, o += 3) {
+      const u = ringCos[j], v = ringSin[j];
+      const nx = u * c + v * Bx, ny = v * By, nz = u * sn + v * Bz;
+      N[o] = nx; N[o + 1] = ny; N[o + 2] = nz;
+      P[o] = SR * c + WR * nx; P[o + 1] = y + WR * ny; P[o + 2] = SR * sn + WR * nz;
+    }
+  }
+  springGeo.attributes.position.needsUpdate = true;
+  springGeo.attributes.normal.needsUpdate = true;
+}
+const spring = add(inner, springGeo, steel, { cast: false, receive: false });
+spring.frustumCulled = false;
+
+// stem: body, guide rails, centre pole, cross
+for (const g of [
+  block(3.5, 2.8, 2.7, 6.7, 0.5, 0.25),
+  at(block(0.5, 1.2, 1.6, 6.2, 0.2, 0.1), 3.7, 0, 0), at(block(0.5, 1.2, 1.6, 6.2, 0.2, 0.1), -3.7, 0, 0),
+  block(2.05, 0.62, 6.5, 10.2, 0.15, 0.15), block(0.62, 2.05, 6.5, 10.2, 0.15, 0.15),
+  block(1.05, 1.05, 1.7, 3, 1.05, 0.25)
+]) add(stem, g, coral, { cast: false, receive: false });
+
+// contact leaves, pins, locating post
+for (const [g, m] of [
+  [at(block(2.3, 0.11, -4.4, 3.2, 0.1, 0.05), 0.6, 0, -5.3), brass],
+  [at(block(1.2, 0.09, -4.4, 1.6, 0.08, 0.04), -1.5, 0, -4.5), brass],
+  [at(block(0.75, 0.2, -8.4, -5, 0.15, 0.08), -3.8, 0, -2.5), brass],
+  [at(block(0.75, 0.2, -8.4, -5, 0.15, 0.08), 2.5, 0, -5), brass],
+  [block(1.95, 1.95, -8.2, -5.1, 1.95, 0.4), std({ color: '#3c4448', roughness: 0.4 })],
+  [block(1.75, 1.75, -4.9, -3, 1.75, 0.2), std({ color: '#4d575b', roughness: 0.35 })]
+]) add(inner, g, m, { cast: false, receive: false });
+
+// clear housing: nearly invisible face-on, bright at its edges and highlights.
+// A second, colourless pass writes depth for the visible edges only, so the focus pass keeps them sharp.
+function clearMaterial(color, opacity, depthOnly) {
+  const m = std({ color, opacity, roughness: 0.13, transparent: true, side: THREE.DoubleSide, depthWrite: depthOnly });
+  if (depthOnly) { m.colorWrite = false; m.forceSinglePass = true; }
+  m.onBeforeCompile = s => {
+    s.fragmentShader = s.fragmentShader.replace('#include <opaque_fragment>', `
+      {
+        float facing = saturate( abs( dot( normal, normalize( vViewPosition ) ) ) );
+        float edge = pow( 1.0 - facing, 3.0 );
+        float shine = max( totalSpecular.r, max( totalSpecular.g, totalSpecular.b ) );
+        diffuseColor.a = clamp( diffuseColor.a + edge * 0.45 + shine * 0.55, 0.0, 0.92 );
+        ${depthOnly ? 'if ( diffuseColor.a < 0.36 ) discard;' : ''}
+      }
+      #include <opaque_fragment>`);
+  };
+  m.customProgramCacheKey = () => 'clear' + (depthOnly ? 1 : 0);
+  return m;
+}
+{
+  const lower = loft(7.1, 7.1, 1.1, fillet([[3, -5.1], [0.9, -5.1, 0.5], [0.3, -0.1, 0.2], [-0.7, -0.1, 0.2], [-0.7, 0.9, 0.25], [0.1, 0.9]], 4),
+    { S: 6, E: 1, close0: true });
+  const upper = loft(7.1, 7.1, 1.1, fillet([[0.1, 0.9], [0.1, 1.9, 0.3], [1.5, 6.6, 0.6], [3.0, 6.6, 0.3], [3.0, 5.2]], 5), { S: 6, E: 1 });
+  const none = { cast: false, receive: false };
+  add(inner, lower, clearMaterial('#7d8a90', 0.20, false), none).renderOrder = 1;
+  add(inner, upper, clearMaterial('#e6eef0', 0.06, false), none).renderOrder = 2;
+  add(inner, lower, clearMaterial('#7d8a90', 0.20, true), none).renderOrder = 5;
+  add(inner, upper, clearMaterial('#e6eef0', 0.06, true), none).renderOrder = 5;
+}
+const cap = add(hero, capGeometry(1, 3, { hollow: true }), capHero);
+
+/* ------------------------------------------------------------------ *
+ *  Choreography                                                       *
+ * ------------------------------------------------------------------ */
+// monotone cubic through [time, value] keys, then averaged over +-w seconds so speed changes are soft too
+function track(w, ...keys) {
+  const n = keys.length, m = [], d = [];
+  for (let i = 0; i < n - 1; i++) d.push((keys[i + 1][1] - keys[i][1]) / (keys[i + 1][0] - keys[i][0]));
+  for (let i = 0; i < n; i++) {
+    if (i === 0) m.push(d[0]);
+    else if (i === n - 1) m.push(d[n - 2]);
+    else m.push(d[i - 1] * d[i] > 0 ? 2 * d[i - 1] * d[i] / (d[i - 1] + d[i]) : 0);
+  }
+  const raw = t => {
+    if (t <= keys[0][0]) return keys[0][1] + m[0] * (t - keys[0][0]);
+    if (t >= keys[n - 1][0]) return keys[n - 1][1] + m[n - 1] * (t - keys[n - 1][0]);
+    let i = 0;
+    while (t > keys[i + 1][0]) i++;
+    const h = keys[i + 1][0] - keys[i][0], x = (t - keys[i][0]) / h, x2 = x * x, x3 = x2 * x;
+    return (2 * x3 - 3 * x2 + 1) * keys[i][1] + (x3 - 2 * x2 + x) * h * m[i]
+         + (3 * x2 - 2 * x3) * keys[i + 1][1] + (x3 - x2) * h * m[i + 1];
+  };
+  if (!w) return raw;
+  return t => {
+    let sum = 0, tot = 0;
+    for (let i = -4; i <= 4; i++) { const k = 1 + Math.cos(i / 5 * Math.PI); sum += k * raw(t + i / 4 * w); tot += k; }
+    return sum / tot;
+  };
+}
+const ln = Math.log;
+const T = {
+  dist:  track(0.35, [0, ln(0.75)], [2.2, ln(2)], [3.3, ln(5)], [4.6, ln(16)], [6, ln(46)], [7.4, ln(110)], [8.9, ln(330)], [10.2, ln(520)], [12, ln(578)]),
+  yaw:   track(0.35, [0, 84], [3.2, 66], [4.6, 52], [6, 38], [7.4, 30], [8.9, 24], [10.2, 21], [12, 19.5]),
+  pitch: track(0.35, [0, 2], [3.2, 4], [4.6, 8], [6, 14], [7.4, 23], [8.9, 34], [10.2, 38], [12, 39]),
+  roll:  track(0.35, [0, 38], [2, 27], [4.6, 0], [12, 0]),
+  axis:  track(0.2, [0, 0], [3.4, 0], [5.7, 1], [12, 1]),         // far coil -> middle of the switch
+  board: track(0.3, [0, 0], [6.9, 0], [9.7, 1], [12, 1]),         // switch -> middle of the keyboard
+  lift:  track(0.12, [0, 40], [6, 40], [8.3, 0], [12, 0]),        // switch above its socket
+  cap:   track(0.06, [0, 40], [5.4, 40], [7.2, 0], [12, 0]),      // keycap above its stem
+  lean:  track(0.2, [0, 0], [4.5, 0], [5.8, 1], [7.7, 0], [12, 0]),
+  lens:  track(0.3, [0, 0.030], [3.2, 0.027], [4.6, 0.015], [6, 0.010], [7.4, 0.009], [9, 0.006], [12, 0.005]),
+  focus: track(0.3, [0, 0], [3.3, 0], [4.8, 1.5], [6, 4], [8, 6], [10, 0], [12, 0]),
+  key:   track(0.3, [0, 0.7], [5.5, 0.9], [9, 2.9], [12, 3.0]),
+  env:   track(0.3, [0, 1.0], [6, 0.95], [9, 0.72], [12, 0.70]),
+  spin:  track(0.3, [0, 1.15], [5, 0], [12, 0])                   // the studio turns, so highlights travel along the wire
+};
+const bump = (a, b, t) => t <= a || t >= b ? 0 : Math.sin((t - a) / (b - a) * Math.PI) ** 2;
+const PRESS = 10.15;
+function pressAt(t) {
+  const down = sstep(PRESS, PRESS + 0.12, t) * (1 - sstep(PRESS + 0.30, PRESS + 0.56, t));
+  return 0.32 * bump(0.3, 2.5, t)            // the coil breathes
+       + 0.9 * bump(7.08, 7.5, t)            // the keycap seats
+       + TRAVEL * down;                      // the key press
+}
+
+// camera
+const P0_AZ = T.yaw(0.3) * DEG, P0 = new THREE.Vector3(-Math.sin(P0_AZ) * (SR - WR), -0.6, -Math.cos(P0_AZ) * (SR - WR));
+const BOARD = new THREE.Vector3(6, 3, 7);
+let startNudge = 0;
+const view = { target: new THREE.Vector3(), pos: new THREE.Vector3(), d: 1, roll: 0 };
+function setView(t) {
+  const d = Math.exp(T.dist(t)), yaw = T.yaw(t) * DEG, pitch = T.pitch(t) * DEG, a = T.axis(t), b = T.board(t), y = T.lift(t);
+  const tx = HERO.x + P0.x * (1 - a), ty = y + lerp(P0.y + startNudge * (1 - sstep(0.3, 2.4, t)), 1.8, a), tz = HERO.z + P0.z * (1 - a);
+  view.target.set(lerp(tx, BOARD.x, b), lerp(ty, BOARD.y, b), lerp(tz, BOARD.z, b));
+  view.pos.set(Math.sin(yaw) * Math.cos(pitch), Math.sin(pitch), Math.cos(yaw) * Math.cos(pitch)).multiplyScalar(d).add(view.target);
+  view.d = d;
+  view.roll = T.roll(t) * DEG;
+}
+
+// Turn the spring so the camera leaves through the middle of a gap between two coils,
+// then start the shot exactly on the wire of the far coil.
+{
+  let az = 0, y = 0;
+  for (let t = 2.4; t < 4.6; t += 0.002) {
+    setView(t);
+    const x = view.pos.x - HERO.x, z = view.pos.z - HERO.z;
+    az = Math.atan2(z, x); y = view.pos.y - T.lift(t);
+    if (Math.hypot(x, z) >= SR) break;
+  }
+  const pitch = pitchOf(S_LEN), s = 1 + (y - S_Y0 - DEAD) / pitch;
+  springPhase = az - TAU * (s + 0.5);
+  const s0 = (Math.atan2(P0.z, P0.x) - springPhase) / TAU, sWant = 1 + (P0.y - S_Y0 - DEAD) / pitch;
+  startNudge = wireY(s0 + Math.round(sWant - s0), S_LEN) - P0.y + 0.03;
+}
+
+function pose(t) {
+  const lift = T.lift(t), press = pressAt(t), lean = T.lean(t);
+  hero.position.set(HERO.x, lift, HERO.z);
+  hero.rotation.set(0.05 * lean, 0, -0.09 * lean);
+  stem.position.y = -press;
+  updateSpring(press);
+  cap.position.y = CAP_Y + T.cap(t) - press;
+  inner.visible = t < 9.2;                               // under the keycap by then
+
+  const s = t - (PRESS + 0.08), on = s > 0 ? Math.min(1, s / 0.05) : 0;
+  wave.uWave.value.set(Math.max(0, s) * 175, 20 + Math.max(0, s) * 16, on * 2.6 * Math.exp(-s * 1.4), on * 3.2 * Math.exp(-s * 3));
+  glowPlane.visible = s > 0;
+
+  const e = T.env(t), spin = T.spin(t);
+  scene.environmentIntensity = e;
+  scene.environmentRotation.y = spin;
+  steel.envMapIntensity = e * 1.15;
+  steel.envMapRotation.y = spin;
+  keyLight.intensity = T.key(t);
+}
+
+/* ------------------------------------------------------------------ *
+ *  Render passes                                                      *
+ * ------------------------------------------------------------------ */
+const rt = (w, h, depth) => {
+  const r = new THREE.WebGLRenderTarget(w, h, {
+    type: THREE.HalfFloatType, format: THREE.RGBAFormat, minFilter: THREE.LinearFilter, magFilter: THREE.LinearFilter,
+    depthBuffer: !!depth, stencilBuffer: false, generateMipmaps: false
+  });
+  if (depth) r.depthTexture = new THREE.DepthTexture(w, h, THREE.UnsignedIntType);
+  return r;
+};
+const rtScene = rt(W, H, true), rtSum = rt(W, H);
+const BW = W / 4, BH = H / 4, rtA = rt(BW, BH), rtB = rt(BW, BH), rtC = rt(BW, BH), rtD = rt(BW, BH);
+
+const quadScene = new THREE.Scene(), quadCam = new THREE.OrthographicCamera(-1, 1, 1, -1, 0, 1);
+const quadGeo = new THREE.BufferGeometry();
+quadGeo.setAttribute('position', new THREE.Float32BufferAttribute([-1, -1, 0, 3, -1, 0, -1, 3, 0], 3));
+quadGeo.setAttribute('uv', new THREE.Float32BufferAttribute([0, 0, 2, 0, 0, 2], 2));
+const quad = new THREE.Mesh(quadGeo);
+quad.frustumCulled = false;
+quadScene.add(quad);
+const passMat = (uniforms, fragmentShader, extra = {}) => new THREE.ShaderMaterial({
+  uniforms, fragmentShader, depthTest: false, depthWrite: false,
+  vertexShader: 'varying vec2 vUv;\nvoid main() { vUv = uv; gl_Position = vec4( position.xy, 0.0, 1.0 ); }', ...extra
+});
+function pass(material, target) {
+  quad.material = material;
+  renderer.setRenderTarget(target);
+  renderer.render(quadScene, quadCam);
+}
+
+// Add one lens sample to the sum. A small blur, sized to the space between lens samples, hides the sampling pattern.
+const sumMat = passMat({
+  tColor: { value: rtScene.texture }, tDepth: { value: rtScene.depthTexture },
+  uNear: { value: 1 }, uFar: { value: 1 }, uFocus: { value: 1 }, uCoc: { value: 0 }, uWeight: { value: 1 }, uSeed: { value: 0 }
+}, `
+  uniform sampler2D tColor; uniform sampler2D tDepth;
+  uniform float uNear, uFar, uFocus, uCoc, uWeight, uSeed;
+  varying vec2 vUv;
+  const vec2 PX = vec2( 1.0 / ${W}.0, 1.0 / ${H}.0 );
+  float coc( vec2 p ) {
+    float z = uNear * uFar / ( uFar - ( uFar - uNear ) * texture2D( tDepth, p ).x );
+    return min( 48.0, uCoc * abs( 1.0 / uFocus - 1.0 / z ) );
+  }
+  vec3 fetch( vec2 p ) {
+    vec3 c = texture2D( tColor, p ).rgb;
+    if ( ! ( c.r + c.g + c.b < 1.0e5 ) ) c = vec3( 0.0 );
+    return clamp( c, 0.0, 20.0 );
+  }
+  void main() {
+    float r = coc( vUv );
+    vec3 sum = fetch( vUv );
+    float tot = 1.0;
+    if ( r > 0.6 ) {
+      float rot = 6.2831853 * fract( 52.9829189 * fract( dot( gl_FragCoord.xy + uSeed * 5.588238, vec2( 0.06711056, 0.00583715 ) ) ) );
+      for ( int i = 0; i < 14; i ++ ) {
+        float fi = float( i ), rad = sqrt( ( fi + 0.5 ) / 14.0 ) * r, a = fi * 2.3999632 + rot;
+        vec2 p = vUv + vec2( cos( a ), sin( a ) ) * rad * PX;
+        float w = clamp( coc( p ) - rad + 1.5, 0.03, 1.0 );
+        sum += fetch( p ) * w;
+        tot += w;
+      }
+    }
+    gl_FragColor = vec4( sum / tot * uWeight, uWeight );
+  }`, { transparent: true, blending: THREE.CustomBlending, blendEquation: THREE.AddEquation, blendSrc: THREE.OneFactor, blendDst: THREE.OneFactor });
+
+const brightMat = passMat({ tColor: { value: rtSum.texture } }, `
+  uniform sampler2D tColor; varying vec2 vUv;
+  void main() {
+    vec2 o = vec2( 1.0 / ${W}.0, 1.0 / ${H}.0 );
+    vec3 c = 0.25 * ( texture2D( tColor, vUv + o * vec2( 1.0, 1.0 ) ).rgb + texture2D( tColor, vUv + o * vec2( -1.0, 1.0 ) ).rgb
+                    + texture2D( tColor, vUv + o * vec2( 1.0, -1.0 ) ).rgb + texture2D( tColor, vUv + o * vec2( -1.0, -1.0 ) ).rgb );
+    float l = max( c.r, max( c.g, c.b ) );
+    gl_FragColor = vec4( min( c * smoothstep( 0.9, 2.4, l ), vec3( 8.0 ) ), 1.0 );
+  }`);
+const blurMat = passMat({ tColor: { value: null }, uDir: { value: new THREE.Vector2() } }, `
+  uniform sampler2D tColor; uniform vec2 uDir; varying vec2 vUv;
+  void main() {
+    vec3 c = vec3( 0.0 ); float tot = 0.0;
+    for ( int i = -8; i <= 8; i ++ ) {
+      float x = float( i ), w = exp( - x * x / 24.0 );
+      c += texture2D( tColor, vUv + uDir * x ).rgb * w; tot += w;
+    }
+    gl_FragColor = vec4( c / tot, 1.0 );
+  }`);
+const finalMat = passMat({
+  tColor: { value: rtSum.texture }, tB1: { value: rtA.texture }, tB2: { value: rtD.texture },
+  uExposure: { value: 1 }, uSeed: { value: 0 }
+}, `
+  uniform sampler2D tColor; uniform sampler2D tB1; uniform sampler2D tB2;
+  uniform float uExposure, uSeed;
+  varying vec2 vUv;
+  float hash( vec2 p ) { vec3 q = fract( vec3( p.xyx ) * 0.1031 ); q += dot( q, q.yzx + 33.33 ); return fract( ( q.x + q.y ) * q.z ); }
+  vec3 aces( vec3 c ) {
+    c = mat3( 0.59719, 0.07600, 0.02840, 0.35458, 0.90834, 0.13383, 0.04823, 0.01566, 0.83777 ) * c;
+    c = ( c * ( c + 0.0245786 ) - 0.000090537 ) / ( c * ( 0.983729 * c + 0.4329510 ) + 0.238081 );
+    return clamp( mat3( 1.60475, -0.10208, -0.00327, -0.53108, 1.10813, -0.07276, -0.07367, -0.00605, 1.07602 ) * c, 0.0, 1.0 );
+  }
+  void main() {
+    vec3 c = texture2D( tColor, vUv ).rgb + 0.10 * texture2D( tB1, vUv ).rgb + 0.12 * texture2D( tB2, vUv ).rgb;
+    vec2 q = ( vUv - 0.5 ) * vec2( 1.0, 0.72 );
+    c *= uExposure * mix( 1.0, 0.5, smoothstep( 0.22, 0.66, length( q ) ) );
+    c = aces( c );
+    c = mix( c * 12.92, 1.055 * pow( max( c, vec3( 0.0031308 ) ), vec3( 1.0 / 2.4 ) ) - 0.055, step( vec3( 0.0031308 ), c ) );
+    float n = hash( gl_FragCoord.xy + uSeed * vec2( 17.13, 9.71 ) ) + hash( gl_FragCoord.yx + uSeed * vec2( 5.37, 23.9 ) ) - 1.0;
+    gl_FragColor = vec4( c + n * 0.014, 1.0 );
+  }`);
+
+const vRight = new THREE.Vector3(), vUp = new THREE.Vector3();
+const SHUTTER = 1 / 60;
+
+function drawFrame(time, N) {
+  time = clamp(Number(time) || 0, 0, DURATION);
+  renderer.autoClear = false;
+  renderer.setRenderTarget(rtSum);
+  renderer.clear();
+
+  for (let i = 0; i < N; i++) {
+    const t = clamp(time + (fract(0.5 + i * Math.SQRT2) - 0.5) * SHUTTER, 0, DURATION);
+    pose(t);
+    setView(t);
+
+    // light, moved over its area
+    keyLight.position.set(
+      LIGHT_POS.x + (fract(0.5 + i * 0.7548777) - 0.5) * 60,
+      LIGHT_POS.y,
+      LIGHT_POS.z + (fract(0.5 + i * 0.5698403) - 0.5) * 60);
+
+    // camera, moved over its lens; the projection is sheared so the focus plane stays still
+    const focus = Math.max(view.d * 0.5, view.d - T.focus(t)), aperture = T.lens(t) * view.d;
+    camera.near = Math.max(0.012, view.d * 0.02);
+    camera.up.set(0, 1, 0);
+    camera.position.copy(view.pos);
+    camera.lookAt(view.target);
+    camera.rotateZ(view.roll);
+    vRight.set(1, 0, 0).applyQuaternion(camera.quaternion);
+    vUp.set(0, 1, 0).applyQuaternion(camera.quaternion);
+    const r = aperture * Math.sqrt((i + 0.5) / N), a = i * GOLDEN, ox = r * Math.cos(a), oy = r * Math.sin(a);
+    camera.position.addScaledVector(vRight, ox).addScaledVector(vUp, oy);
+    camera.updateProjectionMatrix();
+    const e = camera.projectionMatrix.elements;
+    e[8] -= e[0] * ox / focus + (fract(0.5 + i * 0.5698403) - 0.5) * 2.4 / W;
+    e[9] -= e[5] * oy / focus + (fract(0.5 + i * 0.7548777) - 0.5) * 2.4 / H;
+    camera.projectionMatrixInverse.copy(camera.projectionMatrix).invert();
+
+    renderer.setRenderTarget(rtScene);
+    renderer.clear();
+    renderer.render(scene, camera);
+
+    const u = sumMat.uniforms;
+    u.uNear.value = camera.near; u.uFar.value = camera.far; u.uFocus.value = focus;
+    u.uCoc.value = e[5] * aperture * (H / 2) * 1.2 / Math.sqrt(N);
+    u.uWeight.value = 1 / N; u.uSeed.value = i;
+    pass(sumMat, rtSum);
+  }
+
+  pass(brightMat, rtA);
+  const blur = (from, to, x, y) => { blurMat.uniforms.tColor.value = from.texture; blurMat.uniforms.uDir.value.set(x / BW, y / BH); pass(blurMat, to); };
+  blur(rtA, rtB, 1, 0); blur(rtB, rtA, 0, 1);
+  blur(rtA, rtC, 3.5, 0); blur(rtC, rtD, 0, 3.5);
+
+  finalMat.uniforms.uExposure.value = lerp(0.5, 1, sstep(0, 1, time));
+  finalMat.uniforms.uSeed.value = Math.round(time * 60) % 997;
+  pass(finalMat, null);
+}
+
+/* ------------------------------------------------------------------ *
+ *  Playback                                                           *
+ * ------------------------------------------------------------------ */
+let recording = false;
+
+// Draw the exact frame for a moment, at full quality. The first call stops the live loop.
+window.seek = seconds => {
+  recording = true;
+  drawFrame(seconds, SEEK_SAMPLES);
+  gl.finish();
+};
+
+// Live loop: the sample count follows the speed of this machine.
+let samples = softwareGL ? 1 : 4, start = 0, last = 0, avg = 17, hold = 0;
+function tick(now) {
+  if (recording) return;
+  if (!start) start = now;
+  const dt = now - last;
+  last = now;
+  if (dt > 0 && dt < 250) avg += (dt - avg) * 0.1;
+  if (++hold > 30) {
+    if (avg > 23 && samples > 1) { samples--; hold = 0; }
+    else if (avg < 17.6 && samples < 10) { samples++; hold = 0; }
+  }
+  drawFrame(((now - start) / 1000) % DURATION, samples);
+  requestAnimationFrame(tick);
+}
+drawFrame(0, samples);                 // compile the shaders before the clock starts
+requestAnimationFrame(tick);
+</script>
+</body>
+</html>

@@ -1,0 +1,477 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Inside a tooth</title>
+<style>
+  html, body { margin: 0; height: 100%; background: #05080c; overflow: hidden; }
+  canvas { display: block; width: 100vw; height: 100vh; object-fit: contain; }
+</style>
+</head>
+<body>
+<canvas id="film" width="1920" height="1080"></canvas>
+<script type="module">
+import * as THREE from '../../three.module.js';
+
+/* One take, 12 s. Units are millimetres. x across the tooth, y up, z toward the camera.
+   A back tooth: crown 10.4 wide, about 7.5 tall, enamel about 1.3 thick under the
+   groove and 2 at the cusps, about 2.6 of dentin between it and the nerve.
+   The whole tooth is one distance function, so every layer is really there.
+   Every frame depends only on the time.
+
+   0    - 1.9   close on the top, one dark spot in the groove
+   1.9  - 3.4   a line of light passes down and the front turns to glass
+   3.7  - 4.9   the spot goes down through the enamel, narrow
+   4.7  - 7.0   it reaches the dentin, spreads wide, heads for the nerve
+   6.85 - 8.9   a round bur cleans it out, top to bottom
+   8.6  - 9.6   the filling drops in
+   9.6  - 10.8  blue light seals the join, then the whole crown is held        */
+
+const W = 1920, H = 1080, SECONDS = 12, FOV = 24;
+const TAU = Math.PI * 2, DEG = Math.PI / 180;
+const clamp = (x, a = 0, b = 1) => Math.min(b, Math.max(a, x));
+const lerp = (a, b, k) => a + (b - a) * k;
+const sstep = (a, b, x) => { const k = clamp((x - a) / (b - a)); return k * k * (3 - 2 * k); };
+const smoother = (a, b, x) => { const k = clamp((x - a) / (b - a)); return k * k * k * (k * (k * 6 - 15) + 10); };
+const fract = x => x - Math.floor(x);
+
+/* ───────────── renderer ───────────── */
+const canvas = document.getElementById('film');
+const renderer = new THREE.WebGLRenderer({ canvas, antialias: false, preserveDrawingBuffer: true, powerPreference: 'high-performance' });
+renderer.setPixelRatio(1);
+renderer.setSize(W, H, false);
+renderer.toneMapping = THREE.NoToneMapping;          // done in the last pass
+renderer.setClearColor(0x000000, 0);
+renderer.autoClear = false;
+
+const rt = (w, h) => new THREE.WebGLRenderTarget(w, h, { type: THREE.HalfFloatType, minFilter: THREE.LinearFilter, magFilter: THREE.LinearFilter, depthBuffer: false });
+const BW = W / 4, BH = H / 4, one = rt(W, H), sum = rt(W, H), bA = rt(BW, BH), bB = rt(BW, BH), bC = rt(BW, BH);
+const flatScene = new THREE.Scene(), flatCam = new THREE.OrthographicCamera(-1, 1, 1, -1, 0, 1), quad = new THREE.Mesh(new THREE.PlaneGeometry(2, 2));
+quad.frustumCulled = false; flatScene.add(quad);
+const passMat = (uniforms, fragmentShader, extra = {}) => new THREE.ShaderMaterial({ uniforms, fragmentShader, depthTest: false, depthWrite: false,
+  vertexShader: 'varying vec2 vUv; void main(){ vUv = uv; gl_Position = vec4(position.xy, 0.0, 1.0); }', ...extra });
+function pass(material, target) { quad.material = material; renderer.setRenderTarget(target); renderer.render(flatScene, flatCam); }
+
+/* ───────────── the tooth ───────────── */
+const U = {
+  uRes: { value: new THREE.Vector2(W, H) }, uJit: { value: new THREE.Vector2() }, uLens: { value: new THREE.Vector2() },
+  uEye: { value: new THREE.Vector3() }, uR: { value: new THREE.Vector3() }, uU: { value: new THREE.Vector3() }, uF: { value: new THREE.Vector3() },
+  uTan: { value: Math.tan(FOV / 2 * DEG) }, uFocus: { value: 10 }, uTime: { value: 0 },
+  uWipe: { value: 5 }, uScan: { value: 0 },                                   // glass line: height, brightness
+  uEn: { value: 0 }, uW: { value: 0 }, uD: { value: 0 },                      // decay: enamel depth, width and depth in dentin
+  uPrepOn: { value: 0 }, uCut: { value: 4 },                                  // cleaned down to this height
+  uBurOn: { value: 0 }, uBur: { value: new THREE.Vector3() }, uSpin: { value: 0 },
+  uFillOn: { value: 0 }, uDrop: { value: 0 }, uCure: { value: 0 }, uCureY: { value: 4 },
+  uNerve: { value: 0 }
+};
+const filmMat = passMat(U, `
+  uniform vec2 uRes, uJit, uLens;
+  uniform vec3 uEye, uR, uU, uF, uBur;
+  uniform float uTan, uFocus, uTime, uWipe, uScan, uEn, uW, uD, uPrepOn, uCut, uBurOn, uSpin, uFillOn, uDrop, uCure, uCureY, uNerve;
+  varying vec2 vUv;
+
+  float smin(float a, float b, float k){ float h = max(k - abs(a - b), 0.0) / k; return min(a, b) - h * h * k * 0.25; }
+  float smax(float a, float b, float k){ return -smin(-a, -b, k); }
+  float hsh(vec3 p){ p = fract(p * 0.3183099 + vec3(0.1, 0.17, 0.13)); p *= 17.0; return fract(p.x * p.y * p.z * (p.x + p.y + p.z)); }
+  float vnoise(vec3 p){
+    vec3 i = floor(p), f = fract(p); f = f * f * (3.0 - 2.0 * f);
+    return mix(mix(mix(hsh(i), hsh(i + vec3(1.0, 0.0, 0.0)), f.x), mix(hsh(i + vec3(0.0, 1.0, 0.0)), hsh(i + vec3(1.0, 1.0, 0.0)), f.x), f.y),
+               mix(mix(hsh(i + vec3(0.0, 0.0, 1.0)), hsh(i + vec3(1.0, 0.0, 1.0)), f.x), mix(hsh(i + vec3(0.0, 1.0, 1.0)), hsh(i + vec3(1.0, 1.0, 1.0)), f.x), f.y), f.z);
+  }
+
+  /* ---- shapes ---- */
+  // Height of the chewing surface over (x, z): enamel, the filling's own top, and the dentin under the enamel.
+  vec3 tops(vec2 p){
+    float gx = abs(p.x - 0.22 * sin(1.3 * p.y));                 // from the long groove
+    float gz = abs(p.y + 1.5 - 0.25 * sin(1.2 * p.x));           // from the cross groove
+    vec2 q = vec2(gx - 2.75, gz - 2.7);                          // from the nearest cusp tip
+    float r2 = dot(q, q);
+    float size = 1.9 * (1.0 + 0.06 * sin(0.7 * p.x + 0.4) + 0.05 * sin(0.8 * p.y));
+    float ends = smoothstep(2.9, 4.6, gz);
+    float ridge = 0.75 * ends * exp(-gx * gx * 0.22);
+    float a = gx / 0.2, b = gz / 0.22;
+    float fis = 0.5 * (1.0 - ends) / (1.0 + a * a);
+    float fisB = 0.36 * (1.0 - 0.75 * smoothstep(3.6, 5.0, gx)) / (1.0 + b * b);
+    float c = 0.5 + 0.5 * cos(5.0 * atan(q.y, q.x + 0.0001) + 0.8 * sin(p.x * 1.1 + p.y));
+    float fine = 0.10 * c * c * c * sqrt(r2) * exp(-r2 * 0.25);  // small grooves running off each cusp
+    float top = 2.2 + size * exp(-r2 / 4.5) + ridge - fis - fisB - fine;
+    return vec3(top, top + 0.45 * fis, 0.55 + 1.35 * exp(-r2 * 0.25) + 0.5 * ridge);
+  }
+  float side(vec3 p, float inset){
+    float t = min(p.y + 0.3, 4.6);
+    float w = t > -3.3 ? 0.075 * t * t : 0.817 + 0.12 * (-3.3 - t);
+    vec2 q = abs(vec2(p.x, p.z + 1.5)) - (vec2(2.2, 2.5) - w - inset);
+    float d = length(max(q, 0.0)) + min(max(q.x, q.y), 0.0) - 3.0;
+    return d + 0.12 * exp(-p.x * p.x * 1.2) * smoothstep(-2.5, 1.5, p.y);
+  }
+  float outerD(vec3 p, float top){ return smax(side(p, 0.0), (p.y - top) * 0.62, 1.6); }
+  float dentinD(vec3 p, float top){ return smax(side(p, 1.45 * smoothstep(-3.7, 0.2, p.y)), (p.y - top) * 0.62, 1.2); }
+  float cone(vec3 p, vec3 a, vec3 b, float ra, float rb){
+    vec3 pa = p - a, ba = b - a; float h = clamp(dot(pa, ba) / dot(ba, ba), 0.0, 1.0);
+    return length(pa - ba * h) - mix(ra, rb, h);
+  }
+  float pulpD(vec3 p){                                           // chamber, two horns, two canals
+    vec3 c = p - vec3(0.0, -3.0, -0.3), r = vec3(2.0, 1.05, 1.25);
+    float k0 = length(c / r), k1 = length(c / (r * r));
+    float d = k0 < 0.05 ? -1.0 : k0 * (k0 - 1.0) / k1;
+    vec3 m = vec3(abs(p.x), p.y, p.z);
+    d = smin(d, cone(m, vec3(1.25, -2.7, -0.2), vec3(2.15, -1.25, -0.1), 0.5, 0.16), 0.5);
+    return smin(d, cone(m, vec3(1.2, -3.5, -0.3), vec3(2.2, -13.0, -0.5), 0.6, 0.32), 0.5);
+  }
+  float prepD(vec3 p){                                           // the cleaned space: walls open slightly upward, round floor
+    float reach = 0.5 + 0.08 * (p.y - 0.7);
+    vec2 q = vec2(length(vec2(p.x, max(abs(p.z) - 0.3, 0.0))) - reach, -0.33 - p.y);
+    return length(max(q, 0.0)) + min(max(q.x, q.y), 0.0) - 1.35;
+  }
+  float carveD(vec3 p){ return smax(prepD(p), uCut - p.y, 0.35); }
+  float fillD(vec3 p, float top){
+    vec3 q = p - vec3(0.0, uDrop, 0.0);
+    return smax(prepD(q) + 0.018, outerD(q, top), 0.10);
+  }
+  float burD(vec3 p){
+    vec3 q = p - uBur;
+    float ball = length(q) - 0.48 + 0.03 * cos(8.0 * atan(q.z, q.x + 0.0001) + uSpin + q.y * 4.0);
+    float shank = max(length(q.xz) - (0.19 + 0.24 * smoothstep(0.7, 1.9, q.y)), 0.2 - q.y);
+    return smin(ball, shank, 0.15) * 0.8;
+  }
+  // Decay, below zero inside. Narrow through the enamel; wide under it, then a point toward the nerve.
+  float decayD(vec3 p, float dej){
+    float wob = 0.10 * sin(p.x * 5.1 + p.y * 3.3 + 1.0) + 0.07 * sin(p.y * 7.7 - p.x * 4.0 + p.z * 6.0);
+    float rho = length(p.xz), k = clamp((2.1 - p.y) / 1.41, 0.0, 1.0);
+    float d = smax(rho - mix(0.15, 0.40, k * k) * (1.0 + wob), mix(2.1, 0.6, uEn) - p.y, 0.12);
+    if (uW > 0.02 && uD > 0.02) {
+      float s = dej + 0.05 - p.y, r = rho / uW;
+      float f = (r * r + max(s, 0.0) / uD - 1.0 + 0.4 * wob) * 0.5 * min(uW, uD);
+      d = smin(d, max(f, -s), 0.12);
+    }
+    return d;
+  }
+
+  // whole = true: the full outside of the tooth, glass included. whole = false: only what light can't pass.
+  float map(vec3 p, bool whole){
+    vec3 T = tops(p.xz);
+    float d = outerD(p, T.x);
+    if (uPrepOn > 0.5) d = smax(d, -carveD(p), 0.06);
+    if (!whole) {
+      float cz = p.z;
+      if (abs(p.z) < 0.4) cz += 0.16 * (1.0 - smoothstep(-0.25, 0.02, decayD(p, T.z)));
+      d = max(d, min(cz, p.y - uWipe));
+      d = min(d, pulpD(p));
+    }
+    if (uFillOn > 0.5) d = min(d, fillD(p, T.y));
+    if (uBurOn > 0.5) d = min(d, burD(p));
+    return d;
+  }
+  vec3 normalAt(vec3 p, bool whole){
+    vec3 n = vec3(0.0);
+    for (int i = 0; i < 4; i++) {
+      vec3 e = 2.0 * vec3(float(((i + 3) >> 1) & 1), float((i >> 1) & 1), float(i & 1)) - 1.0;
+      n += e * map(p + e * 0.004, whole);
+    }
+    return normalize(n + vec3(0.0, 1.0e-7, 0.0));
+  }
+  float march(vec3 ro, vec3 rd, float t, float far, bool whole){ // distance to the hit, or -1
+    float d = 1.0;
+    for (int i = 0; i < 130; i++) {
+      d = map(ro + rd * t, whole);
+      if (d < 0.002) return t;
+      t += d * 0.78;
+      if (t > far) return -1.0;
+    }
+    return d < 0.03 ? t : -1.0;
+  }
+
+  /* ---- light ---- */
+  const vec3 KEY = vec3(-0.6276, 0.6276, 0.4602);
+  const vec3 RIM = vec3(0.6667, 0.3333, -0.6667);
+  float panel(vec3 d, vec3 c, vec2 size, float soft){            // a softbox seen in direction d
+    float k = dot(d, c); if (k < 0.02) return 0.0;
+    vec3 u = normalize(cross(vec3(0.02, 0.98, 0.17), c)), v = cross(c, u), q = d / k;
+    vec2 a = abs(vec2(dot(q, u), dot(q, v)));
+    return (1.0 - smoothstep(size.x - soft, size.x + soft, a.x)) * (1.0 - smoothstep(size.y - soft, size.y + soft, a.y));
+  }
+  vec3 env(vec3 d){
+    vec3 c = mix(vec3(0.030, 0.045, 0.070), vec3(0.17, 0.21, 0.26), smoothstep(-0.6, 0.9, d.y));
+    c += vec3(1.0, 0.97, 0.93) * 3.0 * panel(d, normalize(vec3(0.15, 1.0, 0.30)), vec2(0.75, 0.45), 0.16);
+    c += vec3(1.0, 0.97, 0.94) * 4.2 * panel(d, normalize(vec3(-1.0, 0.35, 0.60)), vec2(0.17, 0.85), 0.08);
+    c += vec3(0.70, 0.86, 1.0) * 3.0 * panel(d, normalize(vec3(0.95, 0.25, -0.45)), vec2(0.24, 0.90), 0.10);
+    c += vec3(0.85, 0.93, 1.0) * 1.4 * panel(d, normalize(vec3(0.85, 0.40, 0.80)), vec2(0.13, 0.70), 0.08);
+    return c;
+  }
+  float shadowAt(vec3 p){
+    float r = 1.0, t = 0.06;
+    for (int i = 0; i < 18; i++) {
+      float h = map(p + KEY * t, false);
+      r = min(r, 7.0 * h / t);
+      t += clamp(h, 0.06, 0.7);
+      if (r < 0.01 || t > 7.0) break;
+    }
+    r = clamp(r, 0.0, 1.0);
+    return r * r * (3.0 - 2.0 * r);
+  }
+  float openness(vec3 p, vec3 n){
+    float a = 0.0, h = 0.12;
+    for (int i = 0; i < 4; i++) { a += 0.25 * clamp(map(p + n * h, false) / (0.6 * h), 0.0, 1.0); h *= 2.1; }
+    return a;
+  }
+  vec3 bump(vec3 p, vec3 n, float f, float amount){
+    vec3 q = p * f; float b = vnoise(q);
+    vec3 g = vec3(vnoise(q + vec3(0.35, 0.0, 0.0)), vnoise(q + vec3(0.0, 0.35, 0.0)), vnoise(q + vec3(0.0, 0.0, 0.35))) - b;
+    return normalize(n - amount * (g - n * dot(g, n)));
+  }
+  vec3 scanGlow(vec3 p, float od){ return vec3(0.45, 0.82, 1.0) * 2.2 * uScan * exp(-abs(p.y - uWipe) * 13.0) * exp(-abs(od) * 9.0); }
+  float sealBand(vec3 p){ float a = (p.y - uCureY) / 0.32; return uCure * exp(-a * a); }
+
+  /* ---- surfaces ---- */
+  vec3 shade(vec3 p, vec3 rd){
+    vec3 n = normalAt(p, false), T = tops(p.xz), alb, glow = vec3(0.0);
+    float od = outerD(p, T.x), open = openness(p, n), sh = shadowAt(p + n * 0.02);
+    float gloss = 1.0, metal = 0.0, wrap = 0.0;
+
+    if (uBurOn > 0.5 && burD(p) < 0.012) {                       // steel, with one gold band
+      float h = p.y - uBur.y;
+      float band = smoothstep(3.58, 3.62, h) * (1.0 - smoothstep(3.98, 4.02, h));
+      alb = mix(vec3(0.78, 0.81, 0.86), vec3(0.95, 0.66, 0.28), band); metal = 1.0;
+    } else if (uFillOn > 0.5 && fillD(p, T.y) < 0.012) {         // porcelain-white filling
+      alb = vec3(0.86, 0.90, 0.95); gloss = 1.8; wrap = 0.25;
+      float skin = abs(prepD(p - vec3(0.0, uDrop, 0.0)) + 0.018);
+      glow += vec3(0.22, 0.58, 1.0) * 2.4 * sealBand(p) * exp(-skin * 16.0);
+    } else if (pulpD(p) < 0.012) {                               // the nerve
+      float bend = 0.8 * sin(p.y * 2.1) + 2.0 * vnoise(p * 1.6);
+      float f = sin(abs(p.x) * 7.0 + p.y * 0.9 + bend), g = sin(abs(p.x) * 11.0 - p.y * 1.3 + bend * 1.4 + 1.0);
+      float fibre = exp(-f * f * 26.0) + 0.6 * exp(-g * g * 34.0);
+      float beat = 0.5 + 0.5 * sin(p.y * 3.0 - uTime * 7.0);
+      alb = mix(vec3(0.80, 0.15, 0.13), vec3(0.95, 0.52, 0.26), clamp(fibre * 0.6, 0.0, 1.0));
+      float rim = 1.0 - max(dot(n, -rd), 0.0);
+      glow += vec3(1.0, 0.24, 0.16) * (0.10 + 0.22 * rim * rim);
+      glow += uNerve * (vec3(1.0, 0.30, 0.18) * (0.12 + 0.30 * beat) + vec3(1.0, 0.66, 0.30) * fibre * (0.15 + 0.55 * beat));
+      gloss = 1.5; wrap = 0.35;
+    } else {
+      bool inside = od < -0.02;
+      float grain = vnoise(p * 4.0);
+      if (inside) {                                              // a cut or cleaned face: the layers themselves
+        float a = atan(p.x, p.y + 5.5), r = length(vec2(p.x, p.y + 5.5)), dn = dentinD(p, T.z);
+        float line1 = vnoise(vec3(a * 70.0, r * 1.3, p.z * 3.0)), line2 = vnoise(vec3(a * 160.0, r * 2.0, p.z * 3.0 + 7.0));
+        vec3 dentin = mix(vec3(0.64, 0.36, 0.145), vec3(0.93, 0.62, 0.30), 0.25 + 0.45 * line1 + 0.30 * line2);
+        vec3 enamel = mix(vec3(0.60, 0.72, 0.85), vec3(0.88, 0.94, 0.99), 0.25 + 0.35 * line2 + 0.25 * grain + 0.25 * smoothstep(0.0, 1.5, dn));
+        alb = mix(dentin, enamel, smoothstep(-0.015, 0.015, dn));
+        alb += 0.16 * exp(-abs(dn) * 26.0);                      // the join between the two
+        gloss = mix(0.35, 1.2, smoothstep(-0.015, 0.015, dn));
+        glow += vec3(1.0, 0.30, 0.16) * 0.42 * uNerve * exp(-max(pulpD(p), 0.0) * 3.2);
+      } else {                                                   // the outside: clean white enamel, cream root
+        float root = 1.0 - smoothstep(-3.8, -3.5, p.y + 0.12 * sin(p.x * 0.8));
+        alb = mix(vec3(0.865, 0.855, 0.82), vec3(0.94, 0.94, 0.925), grain);
+        alb = mix(alb, vec3(0.78, 0.62, 0.41), root);
+        n = bump(p, n, 3.5, 0.10); n = bump(p, n, 24.0, 0.045);
+        gloss = mix(1.9, 0.6, root); wrap = 0.25;
+      }
+      float L = decayD(p, T.z) + 0.10 * (vnoise(p * 9.0) - 0.5);
+      if (L < 0.4) {                                             // dark like ink, amber where it is still working
+        float dark = 1.0 - smoothstep(-0.07, 0.02, L), core = 1.0 - smoothstep(-0.34, -0.04, L);
+        float halo = inside ? 1.0 - smoothstep(0.0, 0.34, L) : 1.0 - smoothstep(0.0, 0.07, L);
+        alb = mix(alb, alb * vec3(0.78, 0.50, 0.26), 0.65 * halo);
+        alb = mix(alb, mix(vec3(0.17, 0.060, 0.018), vec3(0.014, 0.009, 0.008), core), dark);
+        gloss = mix(gloss, 0.9, dark);
+        if (inside) glow += vec3(1.0, 0.42, 0.10) * 0.16 * exp(-abs(L + 0.03) * 22.0);
+      }
+      if (uFillOn > 0.5) glow += vec3(0.22, 0.58, 1.0) * 1.8 * sealBand(p) * exp(-abs(prepD(p)) * 14.0);
+      glow += scanGlow(p, od);
+    }
+
+    float ndl = dot(n, KEY), ndv = clamp(dot(n, -rd), 0.0, 1.0);
+    vec3 light = vec3(1.0, 0.95, 0.88) * 1.6 * max((ndl + wrap) / (1.0 + wrap), 0.0) * mix(sh, 1.0, 0.12 + 0.3 * wrap);
+    light += mix(vec3(0.13, 0.155, 0.20), vec3(0.40, 0.43, 0.47), 0.5 + 0.5 * n.y) * open;
+    light += vec3(0.60, 0.80, 1.0) * 0.55 * max(dot(n, RIM), 0.0) * open;
+    float F = 0.04 + 0.96 * pow(1.0 - ndv, 5.0);
+    vec3 shine = env(reflect(rd, n)) * mix(open, 1.0, 0.25);
+    return alb * light * (1.0 - 0.94 * metal) + shine * mix(vec3(min(F * gloss, 1.0)), alb, metal) + glow;
+  }
+
+  vec3 backdrop(vec2 q){
+    float r = length(q * vec2(0.62, 0.90) - vec2(0.0, 0.12));
+    return mix(vec3(0.060, 0.108, 0.155), vec3(0.008, 0.013, 0.022), smoothstep(0.0, 1.25, r));
+  }
+
+  void main(){
+    vec2 q = (vUv * uRes + uJit - 0.5 * uRes) / (0.5 * uRes.y);
+    vec3 dir = normalize(uF + uTan * (q.x * uR + q.y * uU));
+    vec3 ro = uEye + uLens.x * uR + uLens.y * uU;
+    vec3 rd = normalize(uEye + dir * (uFocus / dot(dir, uF)) - ro);
+    vec3 col = backdrop(q);
+
+    vec3 inv = 1.0 / (rd + vec3(1.0e-6));
+    vec3 a = (vec3(-6.2, -14.0, -8.0) - ro) * inv, b = (vec3(6.2, 16.0, 5.2) - ro) * inv;
+    vec3 lo = min(a, b), hi = max(a, b);
+    float tn = max(max(max(lo.x, lo.y), lo.z), 0.02), tf = min(min(hi.x, hi.y), hi.z);
+    if (tf > tn) {
+      float t = march(ro, rd, tn, tf, true);
+      if (t > 0.0) {
+        vec3 p = ro + rd * t;
+        if (map(p, false) < 0.015) col = shade(p, rd);
+        else {                                                   // glass: a bright skin, then on to what is behind it
+          vec3 n = normalAt(p, true);
+          float ndv = clamp(dot(n, -rd), 0.0, 1.0), F = 0.04 + 0.96 * pow(1.0 - ndv, 5.0);
+          vec3 r2 = refract(rd, n, 1.0 / 1.05);
+          if (dot(r2, r2) < 0.5) r2 = rd;
+          vec3 p2 = p + r2 * 0.02;
+          float t2 = march(p2, r2, 0.0, 22.0, false);
+          if (t2 >= 0.0) col = shade(p2 + r2 * t2, r2);
+          col *= vec3(0.95, 0.98, 1.0) * (1.0 - F);
+          col += env(reflect(rd, n)) * min(F * 1.5, 1.0);
+          col += vec3(0.24, 0.42, 0.54) * 0.55 * pow(1.0 - ndv, 3.0) + vec3(0.004, 0.007, 0.010);
+          col += scanGlow(p, 0.0);
+          if (uFillOn > 0.5) col += vec3(0.22, 0.58, 1.0) * sealBand(p) * exp(-abs(prepD(p)) * 14.0);
+        }
+      }
+    }
+    gl_FragColor = vec4(col, 1.0);
+  }`);
+
+/* ───────────── what happens when ───────────── */
+function pose(t) {
+  const set = (k, v) => { U[k].value = v; };
+  set('uTime', t);
+
+  // Glass: a level line sweeps down the front.
+  set('uWipe', lerp(4.6, -13, sstep(1.9, 4.3, t)));
+  set('uScan', sstep(1.9, 2.2, t) * (1 - sstep(3.4, 3.9, t)));
+
+  // Decay: down through the enamel, then sideways, then toward the nerve. It stops 0.4 mm short.
+  const gone = t > 8.6;
+  set('uEn', gone ? 0 : 0.2 + 0.8 * sstep(3.7, 4.9, t));
+  set('uW', gone ? 0 : 1.7 * sstep(4.7, 6.2, t));
+  set('uD', gone ? 0 : 0.35 * sstep(4.7, 5.2, t) + 1.95 * sstep(5.2, 7.0, t));
+
+  // The nerve reacts as it gets close, then settles.
+  set('uNerve', 0.10 + 0.90 * sstep(5.5, 6.9, t) * (1 - sstep(7.7, 9.6, t)));
+
+  // Cleaning: the bur sweeps side to side and the floor follows it down.
+  const cut = lerp(3.6, -2.2, sstep(7.35, 8.55, t));
+  set('uPrepOn', t > 7.35 ? 1 : 0);
+  set('uCut', cut);
+  const out = clamp((t - 8.6) / 0.4);
+  const by = Math.max(cut + 0.5, -1.16), centre = 0.5 + 0.08 * (by - 0.7), below = Math.min(0, by + 0.33);
+  const reach = Math.max(0, centre + Math.sqrt(Math.max(0, 0.85 * 0.85 - below * below)));
+  const sweep = Math.sin(TAU * 2.3 * (t - 7.4)) * sstep(7.4, 7.6, t) * (1 - sstep(8.4, 8.62, t));
+  set('uBurOn', t > 6.8 && t < 9.0 ? 1 : 0);
+  U.uBur.value.set(reach * sweep, by + 6 * (1 - sstep(6.85, 7.4, t)) + 12 * out * out, 0.1);
+  set('uSpin', t * 9);
+
+  // Filling: drops in, seats, and blue light runs down the join.
+  set('uFillOn', t > 8.6 ? 1 : 0);
+  set('uDrop', 11 * (1 - smoother(8.6, 9.6, t)));
+  set('uCure', sstep(9.5, 9.7, t) * (1 - sstep(10.3, 10.8, t)));
+  set('uCureY', lerp(3.9, -2.1, sstep(9.6, 10.6, t)));
+}
+
+/* ───────────── camera ───────────── */
+// A curve through [time, value] keys that never overshoots, then softened over ±w seconds.
+function track(w, ...k) {
+  const n = k.length, d = [], m = [];
+  for (let i = 0; i < n - 1; i++) d.push((k[i + 1][1] - k[i][1]) / (k[i + 1][0] - k[i][0]));
+  for (let i = 0; i < n; i++) m.push(i === 0 ? d[0] : i === n - 1 ? d[n - 2] : d[i - 1] * d[i] > 0 ? 2 * d[i - 1] * d[i] / (d[i - 1] + d[i]) : 0);
+  const raw = t => {
+    if (t <= k[0][0]) return k[0][1] + m[0] * (t - k[0][0]);
+    if (t >= k[n - 1][0]) return k[n - 1][1] + m[n - 1] * (t - k[n - 1][0]);
+    let i = 0; while (t > k[i + 1][0]) i++;
+    const h = k[i + 1][0] - k[i][0], x = (t - k[i][0]) / h, x2 = x * x, x3 = x2 * x;
+    return (2 * x3 - 3 * x2 + 1) * k[i][1] + (x3 - 2 * x2 + x) * h * m[i] + (3 * x2 - 2 * x3) * k[i + 1][1] + (x3 - x2) * h * m[i + 1];
+  };
+  return t => { let s = 0, q = 0; for (let i = -4; i <= 4; i++) { const c = 1 + Math.cos(i / 5 * Math.PI); s += c * raw(t + i / 4 * w); q += c; } return s / q; };
+}
+const L = Math.log;
+const CAM = {
+  az:   track(0.3, [0, 32], [1.7, 21], [3.2, 12], [4.6, 7], [6.8, -5], [8.3, -12], [9.6, -18], [12, -24]),           // degrees round from the front
+  el:   track(0.3, [0, 60], [1.7, 48], [3.2, 19], [4.6, 11], [6.8, 8], [8.3, 15], [9.6, 19], [12, 16]),
+  dist: track(0.3, [0, L(8.3)], [1.7, L(10.8)], [3.2, L(20.5)], [4.6, L(14.6)], [6.8, L(13.4)], [8.3, L(17.5)], [9.6, L(20.5)], [10.6, L(22.3)], [12, L(23.2)]),
+  x:    track(0.3, [0, -0.35], [1.7, -0.1], [3.2, 0], [12, 0]),
+  y:    track(0.3, [0, 2.1], [1.7, 1.8], [3.2, 0.2], [4.6, 0.6], [6.8, -0.2], [8.3, 0.5], [9.6, 0.7], [12, 0.5]),
+  lens: track(0.3, [0, 0.012], [1.7, 0.008], [3.2, 0.003], [12, 0.003])                                              // blur, as a share of the distance
+};
+const aim = new THREE.Vector3(), UP = new THREE.Vector3(0, 1, 0);
+function shoot(t, i, N) {
+  const az = CAM.az(t) * DEG, el = CAM.el(t) * DEG, d = Math.exp(CAM.dist(t));
+  const eye = U.uEye.value, F = U.uF.value, R = U.uR.value;
+  aim.set(CAM.x(t), CAM.y(t), 0);
+  eye.set(Math.sin(az) * Math.cos(el), Math.sin(el), Math.cos(az) * Math.cos(el)).multiplyScalar(d).add(aim);
+  F.copy(aim).sub(eye).normalize(); R.crossVectors(F, UP).normalize(); U.uU.value.crossVectors(R, F);
+  U.uFocus.value = d;
+  const r = CAM.lens(t) * d * Math.sqrt((i + 0.5) / N) * Math.min(1, (N - 1) / 7), q = i * 2.39996323;
+  U.uLens.value.set(r * Math.cos(q), r * Math.sin(q));
+  U.uJit.value.set(fract(0.5 + i * 0.7548777) - 0.5, fract(0.5 + i * 0.5698403) - 0.5);
+}
+
+/* ───────────── picture ───────────── */
+// Each frame is the average of N renders spread over the shutter, the lens and the pixel.
+const addMat = passMat({ t: { value: one.texture }, w: { value: 1 } }, `
+  uniform sampler2D t; uniform float w; varying vec2 vUv;
+  void main(){ vec3 c = texture2D(t, vUv).rgb; if (!(c.r + c.g + c.b < 1.0e5)) c = vec3(0.0); gl_FragColor = vec4(clamp(c, 0.0, 16.0) * w, w); }`,
+  { transparent: true, blending: THREE.CustomBlending, blendEquation: THREE.AddEquation, blendSrc: THREE.OneFactor, blendDst: THREE.OneFactor });
+const brightMat = passMat({ t: { value: sum.texture } }, `
+  uniform sampler2D t; varying vec2 vUv;
+  void main(){
+    vec2 o = vec2(1.0 / ${W}.0, 1.0 / ${H}.0);
+    vec3 c = 0.25 * (texture2D(t, vUv + o).rgb + texture2D(t, vUv - o).rgb + texture2D(t, vUv + vec2(o.x, -o.y)).rgb + texture2D(t, vUv + vec2(-o.x, o.y)).rgb);
+    gl_FragColor = vec4(min(c * smoothstep(1.2, 2.8, max(c.r, max(c.g, c.b))), vec3(6.0)), 1.0);
+  }`);
+const blurMat = passMat({ t: { value: null }, dir: { value: new THREE.Vector2() } }, `
+  uniform sampler2D t; uniform vec2 dir; varying vec2 vUv;
+  void main(){ vec3 c = vec3(0.0); float q = 0.0;
+    for (int i = -8; i <= 8; i++) { float x = float(i), w = exp(-x * x / 24.0); c += texture2D(t, vUv + dir * x).rgb * w; q += w; }
+    gl_FragColor = vec4(c / q, 1.0); }`);
+const gradeMat = passMat({ t: { value: sum.texture }, b1: { value: bA.texture }, b2: { value: bC.texture }, seed: { value: 0 } }, `
+  uniform sampler2D t, b1, b2; uniform float seed; varying vec2 vUv;
+  float hash(vec2 p){ vec3 q = fract(vec3(p.xyx) * 0.1031); q += dot(q, q.yzx + 33.33); return fract((q.x + q.y) * q.z); }
+  void main(){
+    vec3 c = texture2D(t, vUv).rgb + 0.12 * texture2D(b1, vUv).rgb + 0.14 * texture2D(b2, vUv).rgb;
+    c *= 0.86 * mix(1.0, 0.62, smoothstep(0.30, 0.74, length((vUv - 0.5) * vec2(1.0, 0.75))));
+    c = clamp(c * (2.51 * c + 0.03) / (c * (2.43 * c + 0.59) + 0.14), 0.0, 1.0);
+    c = mix(c * 12.92, 1.055 * pow(max(c, vec3(0.0031308)), vec3(1.0 / 2.4)) - 0.055, step(vec3(0.0031308), c));
+    gl_FragColor = vec4(c + (hash(gl_FragCoord.xy + seed * vec2(17.13, 9.71)) - 0.5) * 0.012, 1.0);
+  }`);
+
+function draw(time, N, scale) {
+  time = clamp(Number(time) || 0, 0, SECONDS);
+  const w = Math.round(W * scale), h = Math.round(H * scale);
+  if (one.width !== w) one.setSize(w, h);
+  U.uRes.value.set(w, h);
+  renderer.setRenderTarget(sum); renderer.clear();
+  addMat.uniforms.w.value = 1 / N;
+  for (let i = 0; i < N; i++) {
+    const t = clamp(time + (fract(0.5 + i * Math.SQRT2) - 0.5) / 60, 0, SECONDS);
+    pose(t); shoot(t, i, N);
+    pass(filmMat, one);
+    pass(addMat, sum);
+  }
+  const blur = (from, to, x, y) => { blurMat.uniforms.t.value = from.texture; blurMat.uniforms.dir.value.set(x / BW, y / BH); pass(blurMat, to); };
+  pass(brightMat, bA);
+  blur(bA, bB, 1, 0); blur(bB, bA, 0, 1);
+  blur(bA, bB, 3.5, 0); blur(bB, bC, 0, 3.5);
+  gradeMat.uniforms.seed.value = Math.round(time * 30);
+  pass(gradeMat, null);
+}
+
+/* ───────────── playback ───────────── */
+let recording = false;
+window.seek = seconds => { recording = true; draw(seconds, 12, 1); renderer.getContext().finish(); };
+
+// Live, the sharpness follows the speed of this computer. Recorded frames are always full quality.
+const STEPS = [[1, 0.4], [1, 0.5], [1, 0.66], [1, 0.8], [1, 1], [2, 1], [3, 1], [4, 1]];
+let level = 2, best = STEPS.length - 1, began = 0, last = 0, avg = 20, hold = 0;
+draw(0, ...STEPS[level]);                            // get the shaders ready before the clock starts
+requestAnimationFrame(function loop(now) {
+  if (recording) return;
+  if (!began) began = last = now;
+  const dt = now - last; last = now;
+  if (dt > 0 && dt < 400) avg += (dt - avg) * 0.1;
+  if (++hold > 30) {
+    if (avg > 25 && level > 0) { best = Math.max(0, level - 1); level--; hold = 0; }
+    else if (avg < 17.6 && level < best) { level++; hold = 0; }
+  }
+  draw(((now - began) / 1000) % SECONDS, ...STEPS[level]);
+  requestAnimationFrame(loop);
+});
+</script>
+</body>
+</html>

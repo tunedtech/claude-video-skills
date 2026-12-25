@@ -1,0 +1,69 @@
+MOTION GRAPHICS
+Open this whole folder in Claude Code (Claude app, Code tab), pick Opus 5.6, and paste one prompt at a time.
+Do each video in its own copy of this folder, so they don't replace each other.
+
+
+ONE SENTENCE
+
+Read SKILL.md in this folder first. Turn this sentence into an 8-second motion graphics video: Everybody wants the view. Nobody wants the climb.
+
+Swap in your own line. Put something in it people can picture, like a climb, a leak or a door. A few more I made:
+
+For a business: Read SKILL.md in this folder first. Turn this sentence into an 8-second motion graphics video for my roofing company: We find the leak before the rain does.
+
+For a mover: Read SKILL.md in this folder first. Turn this sentence into an 8-second motion graphics video for my moving company: You carry the keys. We'll carry the piano.
+
+For a dog groomer: Read SKILL.md in this folder first. Turn this sentence into an 8-second motion graphics video for my dog grooming shop: Drop off a mop. Pick up a dog.
+
+For Shorts, Reels and TikTok: Read SKILL.md in this folder first. Turn this sentence into a 10-second vertical motion graphics video, 1080x1920: An octopus has three hearts, and one of them stops every time it swims.
+
+Send the same prompt twice, in two copies of the folder, and you'll get two different videos. Keep the better one.
+
+
+STUCK FOR A LINE?
+(Swap in what you do, what people see when you show up, and what they see when you leave. Then pick the one you can see in your head.)
+
+I clean houses. When I show up, there's dishes in the sink and toys all over the floor. When I leave, you can see the counters again. Give me ten lines for a short video. Two short sentences each. Put two things in there people can picture, and flip it halfway through, like this one: You carry the keys. We'll carry the piano.
+
+
+A FEW NUMBERS
+(Take a screenshot of your numbers, put it in this folder and name it numbers.png.)
+
+Read SKILL.md in this folder first. numbers.png is a boring spreadsheet. Turn it into a 10-second motion graphics video that makes the difference impossible to miss.
+
+
+YOUR WEBSITE OR APP
+(Take a screenshot of the top of your page, put it in this folder and name it screenshot.png.)
+
+Read SKILL.md in this folder first. screenshot.png is my website. Turn it into a 12-second motion graphics video that makes somebody want to try it.
+
+
+CHANGE SOMETHING
+(This is what I sent about mine. Say what you want different in yours.)
+
+Read SKILL.md in this folder first. index.html is my video. Make it night, with snow falling, and have the orange one make it all the way to the top by the end. Change only what I asked for and keep everything else the same.
+
+
+A FULL 30-SECOND AD
+(Start in a folder that already has a video you like. Send these one at a time. The first one only writes the words.)
+
+1. Read SKILL.md in this folder first. index.html is my 8-second video. I want to turn it into a 30-second ad for my roofing company, Dry Socks Roofing. Don't build anything yet. First write what the voice should say and save it as script.txt. About 65 words, short sentences, the way a roofer would say it to a neighbor, with something people can picture in every line. Here's what's true about us: we look at your roof from the attic first, we text you photos of whatever we find, we fix most leaks the same day, and the check is free.
+
+Change anything you wouldn't say. Then record it, or use an AI voice, and put it in the folder as voice.mp3.
+
+2. Read SKILL.md in this folder first. script.txt is what the voice says, and voice.mp3 is the recording. Turn index.html into the full 30-second ad. Every line gets its own picture, right when it's said, and it ends on the roof we already have, with our name on it: Dry Socks Roofing. Put the voice on it.
+
+3. Sounds and a phone number: Read SKILL.md in this folder first. index.html is my ad and my sound files are in the sounds folder. Put each one at the moment it happens in the video, and keep them soft under the voice. Also put our phone number under the last line: 555-0134. Then export it again as roof-ad-sound.
+
+4. A tall one (copy the whole folder first, and send this in the copy): Read SKILL.md in this folder first. index.html is my wide ad. Make it a tall one for Reels and TikTok, 1080x1920. Most people watch with the sound off, so put what the voice says on screen, big, a few words at a time, right when it's said. Put our phone number under the last line: 555-0134. Keep the voice on it, then export it.
+
+
+GET THE VIDEO FILE
+
+Check what I need to export this. Explain anything that's missing and ask me before you install it. Then export index.html and tell me where the MP4 is.
+
+
+ADD YOUR OWN SOUNDS
+(The video comes out silent. I make the sounds in ElevenLabs. Put yours in a folder called sounds, named for what they are, like thump.mp3 or hop.mp3.)
+
+Read SKILL.md in this folder first. index.html is my video and my sound files are in the sounds folder. Put each one at the moment it happens in the video and keep them soft. Save the mix as sound.wav, then export the video again.

@@ -1,0 +1,302 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>You carry the keys. We'll carry the piano.</title>
+<!--
+FEELING: You take the light thing. We make the heavy thing look easy.
+HERO: a grand piano, held up by our own words.
+
+SHOT LIST (8 seconds)
+0.00  Close. A ring of house keys drops through the "o" of You and swings from it.
+0.30  Camera pulls back. The rest of "You carry the keys." stands up around it. Hold.
+2.30  Dive on the keys. They slip off the ring, line up and turn into piano keys.
+2.95  The five keys run outward into a full keyboard, and a ripple plays across it.
+3.25  Pull way back while a grand piano grows out of the keyboard. Lid up, legs down.
+4.30  It drops. Thud. The impact shoots out sideways and becomes a board under it.
+4.95  Heave one: "WE'LL CARRY" lifts the board. Heave two: "THE PIANO." lifts the lot.
+5.90  Hold the whole thing. The letters step in place, the piano plays itself.
+-->
+<style>
+  @font-face { font-family: Inter; font-weight: 600; src: url(fonts/inter-600.woff2) format('woff2'); }
+  @font-face { font-family: Inter; font-weight: 800; src: url(fonts/inter-800.woff2) format('woff2'); }
+  html, body { margin: 0; height: 100%; background: #1c56c9; overflow: hidden; }
+  #stage { position: absolute; left: 0; top: 0; width: 1920px; height: 1080px; overflow: hidden; transform-origin: 0 0; background: #2f6fe4; }
+  #stage > * { position: absolute; left: 0; top: 0; width: 1920px; height: 1080px; }
+  #grain { mix-blend-mode: overlay; opacity: .1; }
+</style>
+</head>
+<body>
+<div id="stage"><div id="light"></div><canvas id="c"></canvas><div id="grain"></div></div>
+<script type="module">
+import * as THREE from './three.module.js';
+
+window.FILM = { width: 1920, height: 1080, seconds: 8 };
+const IVORY = '#fffaf0', INK = '#0c0c11', BRASS = '#f0ac35';
+
+/* ---------- timing ---------- */
+const clamp = (x, a = 0, b = 1) => Math.min(b, Math.max(a, x));
+const lerp = (a, b, k) => a + (b - a) * k;
+const xlerp = (a, b, k) => a * Math.pow(b / a, k);
+const seg = (t, a, b) => clamp((t - a) / (b - a));
+const outCubic = p => 1 - Math.pow(1 - p, 3);
+const outQuint = p => 1 - Math.pow(1 - p, 5);
+const inQuad = p => p * p;
+const inOut = p => p < .5 ? 4 * p * p * p : 1 - Math.pow(-2 * p + 2, 3) / 2;
+const smooth = p => p * p * p * (p * (p * 6 - 15) + 10);
+const back = (p, c = 1) => 1 + (c + 1) * Math.pow(p - 1, 3) + c * Math.pow(p - 1, 2);
+const rand = n => { const s = Math.sin(n * 127.1 + 11.7) * 43758.5453; return s - Math.floor(s); };
+
+const T = { catch: .28, dive: 2.3, swap: 2.95, grow: 3.25, fall: 4.28, hit: 4.62, lift1: 4.95, lift2: 5.42, set: 5.95 };
+
+/* ---------- renderer, light, backdrop ---------- */
+const renderer = new THREE.WebGLRenderer({ canvas: document.getElementById('c'), antialias: true, alpha: true, preserveDrawingBuffer: true });
+renderer.setPixelRatio(2); renderer.setSize(1920, 1080, false);
+renderer.toneMapping = THREE.NeutralToneMapping;
+renderer.shadowMap.enabled = true; renderer.shadowMap.type = THREE.PCFShadowMap;
+renderer.localClippingEnabled = true;
+const scene = new THREE.Scene(), camera = new THREE.PerspectiveCamera(30, 16 / 9, .5, 120);
+
+{ // a small photo studio, only there to be reflected
+  const s = new THREE.Scene();
+  const add = (w, h, x, y, z, c, k) => { const m = new THREE.Mesh(new THREE.PlaneGeometry(w, h), new THREE.MeshBasicMaterial({ color: new THREE.Color(c).multiplyScalar(k), side: THREE.DoubleSide })); m.position.set(x, y, z); m.lookAt(0, 0, 0); s.add(m); };
+  s.add(new THREE.Mesh(new THREE.SphereGeometry(40, 32, 16), new THREE.MeshBasicMaterial({ color: new THREE.Color('#3f78e0').multiplyScalar(.55), side: THREE.BackSide })));
+  add(16, 10, -4, 16, 5, '#fff6e6', 7); add(1.5, 20, -17, 5, 6, '#ffffff', 7); add(3, 18, 17, 6, 2, '#dfeaff', 6); add(9, .9, 4, 9, 18, '#ffffff', 4); add(20, 5, 0, 8, -18, '#ffffff', 3);
+  const pm = new THREE.PMREMGenerator(renderer); scene.environment = pm.fromScene(s, .02).texture; scene.environmentIntensity = .75;
+}
+// five lights close together behave like one big soft one
+const suns = [[0, 0], [1.5, .4], [-1.4, .7], [.5, -1.5], [-.7, -1.2]].map(o => {
+  const l = new THREE.DirectionalLight('#fff3de', .8); l.castShadow = true; l.shadow.mapSize.set(2048, 2048); l.shadow.radius = 4; l.shadow.bias = -.0006; l.shadow.normalBias = .02;
+  Object.assign(l.shadow.camera, { left: -13, right: 13, top: 13, bottom: -13, near: 1, far: 60 }); l.userData.o = o; scene.add(l, l.target); return l;
+});
+scene.add(new THREE.HemisphereLight('#fff6e8', '#cdd6ee', .95));
+const shadowPlane = o => { const m = new THREE.Mesh(new THREE.PlaneGeometry(120, 120), new THREE.ShadowMaterial({ color: '#04194f', opacity: o })); m.receiveShadow = true; scene.add(m); return m; };
+const floor = shadowPlane(.5); floor.rotation.x = -Math.PI / 2;
+const wall = shadowPlane(.26); wall.position.set(0, 14, -1.2);
+
+/* ---------- materials ---------- */
+const M = {
+  ivory: new THREE.MeshPhysicalMaterial({ color: IVORY, roughness: .42, clearcoat: .25, clearcoatRoughness: .3 }),
+  ink: new THREE.MeshPhysicalMaterial({ color: INK, roughness: .55, specularIntensity: .25, clearcoat: 1, clearcoatRoughness: .04, side: THREE.DoubleSide }),
+  black: new THREE.MeshPhysicalMaterial({ color: '#101015', roughness: .3, clearcoat: .6, clearcoatRoughness: .2 }),
+  brass: new THREE.MeshStandardMaterial({ color: BRASS, metalness: .5, roughness: .3 }),
+  plate: new THREE.MeshStandardMaterial({ color: BRASS, metalness: .4, roughness: .42, side: THREE.DoubleSide }),
+  board: new THREE.MeshStandardMaterial({ color: '#f0a01c', metalness: 0, roughness: .6 }),
+  steel: new THREE.MeshStandardMaterial({ color: '#f5e6c4', metalness: .8, roughness: .3 }),
+};
+const shine = (m, k) => { m.envMap = scene.environment; m.envMapIntensity = k; return m; };
+for (const [k, v] of Object.entries({ ivory: .3, ink: .5, black: .6, brass: 1.1, plate: .8, board: .22, steel: 1 })) shine(M[k], v);
+M.rise = M.ivory.clone(); M.rise.clippingPlanes = [new THREE.Plane(new THREE.Vector3(0, 1, 0), 0)]; M.rise.clipShadows = true;
+const mesh = (g, m, parent) => { const o = new THREE.Mesh(g, m); o.castShadow = o.receiveShadow = true; parent?.add(o); return o; };
+
+/* ---------- letters: trace Inter into outlines, then make them solid ---------- */
+await Promise.all([document.fonts.load('600 100px Inter', 'You'), document.fonts.load('800 100px Inter', 'WE')]);
+const PX = 640, pen = Object.assign(document.createElement('canvas'), { width: 860, height: 900 }).getContext('2d', { willReadFrequently: true });
+function trace(ch, weight) {
+  const W = 860, H = 900, ox = 60, oy = 660;
+  pen.fillStyle = '#000'; pen.fillRect(0, 0, W, H); pen.fillStyle = '#fff'; pen.font = `${weight} ${PX}px Inter`; pen.fillText(ch, ox, oy);
+  const d = pen.getImageData(0, 0, W, H).data, v = (x, y) => d[(y * W + x) * 4] - 127.5, next = new Map(), pt = new Map();
+  const hz = (x, y) => { const k = 2 * (y * W + x); if (!pt.has(k)) { const a = v(x, y), b = v(x + 1, y); pt.set(k, [x + a / (a - b), y]); } return k; };
+  const vt = (x, y) => { const k = 2 * (y * W + x) + 1; if (!pt.has(k)) { const a = v(x, y), b = v(x, y + 1); pt.set(k, [x, y + a / (a - b)]); } return k; };
+  const L = { 1: 'TL', 2: 'RT', 4: 'BR', 8: 'LB', 14: 'LT', 13: 'TR', 11: 'RB', 7: 'BL', 3: 'RL', 6: 'BT', 12: 'LR', 9: 'TB', 5: 'TLBR', 10: 'RTLB' };
+  for (let y = 0; y < H - 1; y++) for (let x = 0; x < W - 1; x++) {
+    const c = (v(x, y) > 0) | (v(x + 1, y) > 0) << 1 | (v(x + 1, y + 1) > 0) << 2 | (v(x, y + 1) > 0) << 3, s = L[c]; if (!s) continue;
+    const e = q => q === 'T' ? hz(x, y) : q === 'B' ? hz(x, y + 1) : q === 'L' ? vt(x, y) : vt(x + 1, y);
+    for (let i = 0; i < s.length; i += 2) next.set(e(s[i]), e(s[i + 1]));
+  }
+  const loops = [];
+  while (next.size) { const start = next.keys().next().value, lp = []; let k = start; do { lp.push(pt.get(k)); const n = next.get(k); next.delete(k); k = n; } while (k !== undefined && k !== start); if (lp.length > 12) loops.push(lp); }
+  const thin = pts => { // drop the points a straight line already covers
+    const far = pts.reduce((b, p, i) => { const q = (p[0] - pts[0][0]) ** 2 + (p[1] - pts[0][1]) ** 2; return q > b[0] ? [q, i] : b; }, [0, 0])[1], keep = new Set([0, far]), ring = [...pts, pts[0]];
+    const go = (a, b) => { let m = 0, at = -1; const [x1, y1] = ring[a], [x2, y2] = ring[b], l = Math.hypot(x2 - x1, y2 - y1) || 1; for (let i = a + 1; i < b; i++) { const q = Math.abs((x2 - x1) * (y1 - ring[i][1]) - (x1 - ring[i][0]) * (y2 - y1)) / l; if (q > m) { m = q; at = i; } } if (m > .32) { keep.add(at); go(a, at); go(at, b); } };
+    go(0, far); go(far, pts.length); return [...keep].sort((a, b) => a - b).map(i => new THREE.Vector2((pts[i][0] - ox) / PX, (oy - pts[i][1]) / PX));
+  };
+  const polys = loops.map(thin).map(p => ({ p, a: THREE.ShapeUtils.area(p) })), big = polys.reduce((a, b) => Math.abs(b.a) > Math.abs(a.a) ? b : a), sign = Math.sign(big.a);
+  const inside = (q, p) => { let r = false; for (let i = 0, j = p.length - 1; i < p.length; j = i++) if ((p[i].y > q.y) !== (p[j].y > q.y) && q.x < (p[j].x - p[i].x) * (q.y - p[i].y) / (p[j].y - p[i].y) + p[i].x) r = !r; return r; };
+  const outer = polys.filter(q => Math.sign(q.a) === sign).map(q => ({ p: q.p, s: new THREE.Shape(q.p) }));
+  for (const q of polys) if (Math.sign(q.a) !== sign) outer.find(o => inside(q.p[0], o.p))?.s.holes.push(new THREE.Path(q.p));
+  return outer.map(o => o.s);
+}
+const glyphs = {};
+function line(text, weight, spacing, depth) { // one em = one unit; each letter turns around its own foot
+  pen.font = `${weight} ${PX}px Inter`; pen.fontKerning = 'normal'; const out = [];
+  [...text].forEach((ch, i) => {
+    if (ch === ' ') return;
+    const w = pen.measureText(ch).width / PX, x = pen.measureText(text.slice(0, i + 1)).width / PX - w + i * spacing, id = ch + weight;
+    if (!glyphs[id]) { const b = .011; const g = new THREE.ExtrudeGeometry(trace(ch, weight), { depth: depth - 2 * b, bevelThickness: b, bevelSize: b, bevelOffset: -b, bevelSegments: 3, curveSegments: 1 }); g.translate(-w / 2, 0, -depth / 2 + b); g.computeBoundingBox(); glyphs[id] = g; pen.font = `${weight} ${PX}px Inter`; }
+    out.push({ ch, i, x: x + w / 2, g: glyphs[id], box: glyphs[id].boundingBox });
+  });
+  out.left = out[0].x + out[0].box.min.x; const z = out[out.length - 1]; out.right = z.x + z.box.max.x; out.width = out.right - out.left; return out;
+}
+const place = (ln, em, parent, mat) => ln.map(l => { const m = mesh(l.g, mat, parent); m.scale.setScalar(em); return Object.assign(m, { userData: { ...l } }); });
+
+/* ---------- first line: "You carry the keys." ---------- */
+const Y0 = 14, EM = 3.02, A = new THREE.Group(); scene.add(A);
+const l1 = line('You carry', 600, -.03, .16), l2 = line('the keys.', 600, -.03, .16), X1 = -8.85, X2 = -3.75, B1 = Y0 + 1.45, B2 = Y0 - 1.6;
+const a1 = place(l1, EM, A, M.ivory), a2 = place(l2, EM, A, M.ivory);
+a1.forEach(m => m.position.set(X1 + (m.userData.x - l1.left) * EM, B1, 0)); a2.forEach(m => m.position.set(X2 + (m.userData.x - l2.left) * EM, B2, 0));
+const theO = a1[1], RING = .92, RT = .075, hook = new THREE.Vector3(theO.position.x, B1 + .115 * EM + RT, 0);
+const hang = new THREE.Group(); scene.add(hang);
+const ringYaw = .85, ring = mesh(new THREE.TorusGeometry(RING, RT, 20, 96), M.brass, hang); ring.position.y = -RING; ring.rotation.y = ringYaw;
+
+/* ---------- a house key that can become a piano key ---------- */
+const PK = { pitch: .235, w: .222, len: 1.5, h: .2, big: 2.5 }, HALF = 96;
+const resample = (p, n) => { const L = [0]; for (let i = 1; i < p.length; i++) L.push(L[i - 1] + Math.hypot(p[i][0] - p[i - 1][0], p[i][1] - p[i - 1][1])); const out = []; let j = 1; for (let k = 0; k < n; k++) { const s = L[L.length - 1] * k / (n - 1); while (j < p.length - 1 && L[j] < s) j++; const u = (s - L[j - 1]) / (L[j] - L[j - 1] || 1); out.push([lerp(p[j - 1][0], p[j][0], u), lerp(p[j - 1][1], p[j][1], u)]); } return out; };
+const BOWS = [2, 3.6, 2.3, 1.75, 2.8];
+function houseKey(i) {
+  const r = .54, cy = -.26, n = BOWS[i], bow = []; for (let k = 0; k <= 60; k++) { const a = Math.PI / 2 - k / 60 * 2.72, c = Math.cos(a), s = Math.sin(a); bow.push([r * Math.sign(c) * Math.abs(c) ** (2 / n), cy + r * Math.sign(s) * Math.abs(s) ** (2 / n)]); }
+  const neck = [[.25, -.82], [.25, -.95], [.18, -.98]], R = [...bow, ...neck, [.18, -1.25]], end = 2.9 + rand(i) * .25;
+  let y = 1.3; for (let k = 0; y < end - .3; k++) { const d = .02 + rand(i * 9 + k) * .14; R.push([.18 - d, -y - .09], [.18 - d, -y - .16], [.17, -y - .25]); y += .27; }
+  R.push([0, -end]); const Lh = [...bow, ...neck, [.18, -end + .2], [0, -end]].map(([x, y]) => [-x, y]);
+  return [resample(R, HALF), resample(Lh, HALF)];
+}
+const flat = (() => { const w = PK.w * PK.big / 2, l = PK.len * PK.big, r = .06, R = [[0, 0], [w, 0], [w, -l + r]]; for (let k = 1; k <= 6; k++) R.push([w - r + r * Math.cos(k / 6 * Math.PI / 2), -l + r - r * Math.sin(k / 6 * Math.PI / 2)]); R.push([0, -l]); return [resample(R, HALF), resample(R.map(([x, y]) => [-x, y]), HALF)]; })();
+function keyShape(src, m) {
+  const mix = s => src[s].map((p, k) => new THREE.Vector2(lerp(p[0], flat[s][k][0], m), lerp(p[1], flat[s][k][1], m)));
+  const s = new THREE.Shape([...mix(0), ...mix(1).slice(1, -1).reverse()]), hr = .17 * (1 - m * 1.6);
+  if (hr > .01) s.holes.push(new THREE.Path().absarc(0, -.02, hr, 0, Math.PI * 2, true));
+  const b = .022, depth = lerp(.1, PK.h * PK.big, m), g = new THREE.ExtrudeGeometry(s, { depth: depth - 2 * b, bevelThickness: b, bevelSize: b, bevelOffset: -b, bevelSegments: 2, curveSegments: 24 }); g.translate(0, 0, b); return g;
+}
+const five = BOWS.map((_, i) => { const o = mesh(new THREE.BufferGeometry(), shine(new THREE.MeshPhysicalMaterial({ color: BRASS }), 1), scene); o.matrixAutoUpdate = false; o.userData = { src: houseKey(i), m: -1 }; return o; });
+const cBrass = new THREE.Color(BRASS), cIvory = new THREE.Color(IVORY);
+
+/* ---------- the piano, in tenths of a metre; keyboard front at z = 0 ---------- */
+const P = new THREE.Group(); P.rotation.order = 'YXZ'; scene.add(P);
+const whiteG = keyShape(flat, 1); whiteG.scale(1 / PK.big, 1 / PK.big, 1 / PK.big);
+const rbox = (w, h, d, r = .06) => { const s = new THREE.Shape(), a = w / 2 - r, b = h / 2 - r; s.absarc(a, b, r, 0, Math.PI / 2); s.absarc(-a, b, r, Math.PI / 2, Math.PI); s.absarc(-a, -b, r, Math.PI, Math.PI * 1.5); s.absarc(a, -b, r, Math.PI * 1.5, Math.PI * 2); const e = Math.min(r, d / 3); const g = new THREE.ExtrudeGeometry(s, { depth: d - 2 * e, bevelThickness: e, bevelSize: e, bevelOffset: -e, bevelSegments: 3, curveSegments: 6 }); g.translate(0, 0, -d / 2 + e); return g; };
+const KT = 7.3, MID = 25, whites = [], blacks = [], keyX = i => (i - 25.5) * PK.pitch, blackG = rbox(.13, .14, .95, .025);
+for (let i = 0; i < 52; i++) {
+  const w = mesh(whiteG, M.ivory, P); w.position.set(keyX(i), KT - PK.h, -PK.len); w.rotation.x = -Math.PI / 2; whites.push(w);
+  if ([0, 2, 3, 5, 6].includes(i % 7) && i < 51) { const b = mesh(blackG, M.black, P); b.userData.i = i; blacks.push(b); }
+}
+const armL = mesh(rbox(1.36, 2.3, 2.3, .16), M.ink, P), armR = mesh(armL.geometry, M.ink, P), slip = mesh(rbox(15, .62, .4, .1), M.ink, P), bed = mesh(rbox(14.6, .45, 2.2, .06), M.ink, P);
+const F = 1.7, body = new THREE.Group(); body.position.z = -F; P.add(body);
+const outline = (() => { const s = new THREE.Shape(); s.moveTo(-7.5, 0); s.lineTo(-7.5, 11.6); s.bezierCurveTo(-7.5, 15, -2.4, 15.4, -1.2, 12); s.bezierCurveTo(-.2, 9.2, 2.1, 8.4, 4.4, 7.2); s.bezierCurveTo(6.5, 6.1, 7.5, 5, 7.5, 3.1); s.lineTo(7.5, 0); return s.getPoints(28).filter((p, i, a) => !i || p.distanceTo(a[i - 1]) > 1e-4); })();
+const inset = (pts, d) => { const n = pts.length, ccw = Math.sign(THREE.ShapeUtils.area(pts)); return pts.map((p, i) => { const a = pts[(i + n - 1) % n], b = pts[(i + 1) % n], u = p.clone().sub(a).normalize(), v = b.clone().sub(p).normalize(), nu = new THREE.Vector2(-u.y, u.x), nv = new THREE.Vector2(-v.y, v.x), m = nu.clone().add(nv).normalize(); return p.clone().addScaledVector(m, ccw * d / Math.max(.35, m.dot(nu))); }); };
+const up = (shape, y, depth, b = .06) => { const g = new THREE.ExtrudeGeometry(shape, { depth: depth - 2 * b, bevelThickness: b, bevelSize: b, bevelOffset: -b, bevelSegments: 3 }); g.rotateX(-Math.PI / 2); g.translate(0, y + b, 0); return g; };
+const inner = inset(outline, .42), rimShape = new THREE.Shape(outline); rimShape.holes.push(new THREE.Path(inner));
+mesh(up(rimShape, 6.6, 3.3, .09), M.ink, body); mesh(up(new THREE.Shape(inset(outline, .1)), 6.62, .3), M.ink, body);
+{ const g = new THREE.ShapeGeometry(new THREE.Shape(inset(outline, .4))); g.rotateX(-Math.PI / 2); mesh(g, M.plate, body).position.y = 8.75;
+  const depthAt = x => { let m = 0; inner.forEach((p, i) => { const q = inner[(i + 1) % inner.length]; if ((p.x - x) * (q.x - x) <= 0 && p.x !== q.x) m = Math.max(m, lerp(p.y, q.y, (x - p.x) / (q.x - p.x))); }); return m; };
+  for (let k = 0; k < 44; k++) { const x = lerp(-6.7, 6.6, k / 43), l = Math.max(.8, depthAt(x) - 1.7); const s = mesh(new THREE.BoxGeometry(.035, .035, l), M.steel, body); s.position.set(x, 9.05, -1 - l / 2); s.castShadow = false; }
+  mesh(rbox(13.2, .3, .45, .05), M.black, body).position.set(0, 9.25, -2.3); }
+const lid = new THREE.Group(); lid.position.set(-7.5, 9.93, 0); body.add(lid);
+{ const g = up(new THREE.Shape(inset(outline, -.12)), 0, .24, .07); g.translate(7.5, 0, 0); mesh(g, M.ink, lid); }
+const prop = mesh(new THREE.CylinderGeometry(.09, .09, 1, 16), M.brass, body);
+const desk = new THREE.Group(); desk.position.set(0, 9.75, -.75); body.add(desk); mesh(rbox(7.4, 2.1, .16, .3), M.ink, desk).position.y = 1.05;
+const legs = [[-6.3, -1.2], [6.3, -1.2], [-3.9, -11.2]].map(([x, z]) => { const g = new THREE.Group(); g.position.set(x, 6.7, z); P.add(g); mesh(new THREE.CylinderGeometry(.62, .36, 6.1, 40), M.ink, g).position.y = -3.05; mesh(new THREE.CylinderGeometry(.44, .44, .16, 40), M.brass, g).position.y = -6.05; mesh(new THREE.SphereGeometry(.34, 28, 20), M.brass, g).position.y = -6.36; return g; });
+const lyre = new THREE.Group(); lyre.position.set(0, 6.7, -2.6); P.add(lyre);
+for (const x of [-.55, .55]) mesh(new THREE.CylinderGeometry(.13, .13, 5, 20), M.ink, lyre).position.set(x, -2.5, 0);
+mesh(rbox(2.3, .6, .9, .1), M.ink, lyre).position.y = -5.2; for (const x of [-.6, 0, .6]) mesh(rbox(.26, .1, 1.1, .04), M.brass, lyre).position.set(x, -5.35, .75);
+
+/* ---------- second line: the words that do the carrying ---------- */
+const WIDE = 12.4, DEEP = .5, H = new THREE.Group(); scene.add(H);
+const n1 = line("WE’LL CARRY", 800, -.02, .5), n2 = line('THE PIANO.', 800, -.02, .43), e1 = WIDE / n1.width, e2 = WIDE / n2.width, CAP = n1.find(l => l.ch === 'E').box.max.y;
+const c1 = CAP * e1, c2 = CAP * e2, GAP = .3, PAD = .07, BOARD = .17;
+const h1 = place(n1, e1, H, M.rise), h2 = place(n2, e2, H, M.rise);
+h1.forEach(m => m.position.x = (m.userData.x - n1.left) * e1 - WIDE / 2); h2.forEach(m => m.position.x = (m.userData.x - n2.left) * e2 - WIDE / 2);
+[...h1, ...h2].forEach(m => m.scale.z = DEEP / (m.geometry.boundingBox.max.z - m.geometry.boundingBox.min.z));
+const board = mesh(rbox(WIDE + .3, BOARD, 6.1, .05), M.board, H); board.position.z = -2.75;
+
+/* ---------- grain, always the same for the same frame ---------- */
+const grain = document.getElementById('grain'), light = document.getElementById('light');
+{ const c = Object.assign(document.createElement('canvas'), { width: 256, height: 256 }), x = c.getContext('2d'), im = x.createImageData(256, 256); let s = 7; for (let i = 0; i < im.data.length; i += 4) { s = (s * 1103515245 + 12345) % 2147483648; const v = 60 + (s >> 8) % 136; im.data[i] = im.data[i + 1] = im.data[i + 2] = v; im.data[i + 3] = 255; } x.putImageData(im, 0, 0); grain.style.backgroundImage = `url(${c.toDataURL()})`; }
+
+/* ---------- one moment of the film ---------- */
+const v3 = (x, y, z) => new THREE.Vector3(x, y, z), W1 = v3(hook.x, Y0 - 4.6, .3), SMALL = .41, YAW = -.6, HOVER = 2.7;
+const pulse = (t, at, up, down) => t < at ? 0 : t < at + up ? Math.sin((t - at) / up * Math.PI / 2) : Math.max(0, 1 - (t - at - up) / down) ** 2;
+const m4 = new THREE.Matrix4(), q1 = new THREE.Quaternion(), q2 = new THREE.Quaternion(), p1 = v3(), p2 = v3(), s1 = v3(), one = v3(1, 1, 1);
+
+window.seek = t => {
+  t = clamp(t, 0, FILM.seconds);
+  const pull = smooth(seg(t, .22, 1.2)), dive = inOut(seg(t, T.dive, T.swap)), zoom = inOut(seg(t, 3.0, 4.2)), since = t - T.hit;
+
+  /* first line */
+  A.visible = wall.visible = t < 3.12;
+  const tug = t > T.catch ? -.11 * Math.exp(-7 * (t - T.catch)) * Math.sin(22 * (t - T.catch)) : 0;
+  a1.forEach((m, k) => {
+    const at = .34 + (k - 3) * .05, p = k < 3 ? 1 : outCubic(seg(t, at, at + .5));
+    m.visible = p > 0; m.rotation.x = -1.65 * (1 - p); m.position.y = B1 + (k < 3 ? tug * [.5, 1, .5][k] : -.5 * (1 - p)); m.position.z = -1 * (1 - p);
+  });
+  a2.forEach((m, k) => { const at = .55 + k * .045, p = outCubic(seg(t, at, at + .55)); m.visible = p > 0; m.rotation.x = -1.65 * (1 - p); m.position.y = B2 - .5 * (1 - p); m.position.z = -(1 - p); });
+  wall.material.opacity = .26 * (1 - seg(t, 2.6, 3));
+
+  /* key ring: falls, catches, swings */
+  const drop = t < T.catch ? 1.05 * (1 - ((t + .1) / (T.catch + .1)) ** 2) : 0, tw = t + .05;
+  const swing = .82 * Math.exp(-1.55 * tw) * Math.cos(6.1 * tw);
+  hang.visible = t < 3.12; hang.position.copy(hook); hang.position.y += drop + tug; hang.rotation.z = swing + .012 * Math.sin(t * 2.4); hang.updateMatrixWorld(true);
+
+  /* piano: where it is, how it's turned */
+  const fall = inQuad(seg(t, T.fall, T.hit)), over = Math.max(0, since);
+  const heave = a => { const u = Math.max(0, t - a); return 1 - Math.exp(-9.5 * u) * (Math.cos(8 * u) + 9.5 / 8 * Math.sin(8 * u)); }; // a heavy push: slow to start, a hair too far, settles
+  const lift = (c1 + PAD) * heave(T.lift1) + (c2 + GAP) * heave(T.lift2);
+  const step = seg(t, T.set, T.set + .5), beat = (t - T.set) * 6.2;
+  const bob = step * .028 * Math.sin(beat * 2), sway = step * .0065 * Math.sin(beat);
+  const thump = since > 0 ? .13 * Math.exp(-9 * since) * Math.abs(Math.sin(19 * since)) : 0;
+  const base = t < T.hit ? lerp(HOVER, BOARD, fall) : BOARD + thump + lift + bob;
+  const scale = xlerp(PK.big, SMALL, zoom), turn = inOut(seg(t, 3.05, 4.25));
+  P.visible = t >= 2.78;
+  P.scale.setScalar(scale); P.rotation.set(Math.PI / 2 * (1 - turn), YAW * smooth(seg(t, 3.2, 4.4)), sway * -.6);
+  const piv = v3(lerp(keyX(MID), 0, zoom), lerp(KT, 0, zoom), lerp(-.75, -3.2, zoom)), W = v3(lerp(W1.x, 0, zoom), lerp(W1.y, base, zoom), lerp(W1.z, -1.75, zoom));
+  P.position.copy(W).sub(piv.multiplyScalar(scale).applyQuaternion(P.quaternion)); P.updateMatrixWorld(true);
+
+  /* the five keys, on their way from ring to keyboard */
+  five.forEach((o, i) => {
+    o.visible = t < T.swap; if (!o.visible) return;
+    const d = Math.abs(i - 2) * .03, mv = inOut(seg(t, T.dive + d, T.swap - .1 + d * .8)), m = smooth(seg(t, T.dive + .16 + d, T.swap - .02));
+    if (o.userData.m !== m) { o.geometry.dispose(); o.geometry = keyShape(o.userData.src, m); o.userData.m = m; }
+    o.material.color.copy(cBrass).lerp(cIvory, m ** 3); o.material.metalness = .5 * (1 - m) ** 2; o.material.envMapIntensity = lerp(1.1, .3, m); o.material.roughness = lerp(.3, .42, m); o.material.clearcoat = .25 * m; o.material.clearcoatRoughness = .3;
+    const ph = (i - 2) * .3, lag = .3 * Math.exp(-1.35 * tw) * Math.sin(7.3 * tw - .4 - i * .22) + .015 * Math.sin(t * 2.4 + i);
+    p1.set(RING * Math.sin(ph) * Math.cos(ringYaw), -RING - (RING - .04) * Math.cos(ph), -RING * Math.sin(ph) * Math.sin(ringYaw) - .05).applyMatrix4(hang.matrixWorld);
+    q1.setFromEuler(new THREE.Euler(0, (i - 2) * -.12 + .25 * lag, hang.rotation.z + (i - 2) * .235 + lag));
+    m4.compose(p2.set(keyX(MID - 2 + i), KT - PK.h, -PK.len), q2.setFromEuler(new THREE.Euler(-Math.PI / 2, 0, 0)), one).premultiply(P.matrixWorld).decompose(p2, q2, s1);
+    p1.lerp(p2, mv); p1.z += Math.sin(mv * Math.PI) * .8; o.matrix.compose(p1, q1.slerp(q2, mv), one);
+  });
+
+  /* keyboard runs outward, then plays */
+  const press = i => clamp(pulse(t, 3.42 + i * .0115, .05, .16) + (since > 0 ? pulse(t, T.hit + rand(i) * .05, .03, .2) * .8 : 0) + pulse(t, 6.15 + i * .013, .06, .2) + pulse(t, 7.05 + (51 - i) * .013, .06, .2));
+  whites.forEach((w, i) => { const d = Math.max(0, Math.abs(i - MID) - 2), p = d ? seg(t, 2.79 + d * .02, 3.05 + d * .02) : +(t >= T.swap); w.visible = p > 0; w.scale.set(1, Math.max(.001, back(outCubic(p) , .6 * (1 - p))), 1); w.rotation.x = -Math.PI / 2 + .075 * press(i); });
+  blacks.forEach(b => { const i = b.userData.i, d = Math.abs(i + .5 - MID), p = outCubic(seg(t, 2.88 + d * .02, 3.12 + d * .02)); b.visible = p > 0; b.scale.setScalar(Math.max(.001, p)); b.position.set(keyX(i) + PK.pitch / 2, KT + .06 + (1 - p) * .5 - .07 * press(i) * (i % 3 === 0), -1.03); });
+
+  /* the case closes around it, and the body grows out of the back */
+  const arm = outQuint(seg(t, 3.3, 3.75)); armL.visible = armR.visible = slip.visible = bed.visible = arm > 0;
+  armL.position.set(-6.82 - 7 * (1 - arm), 7.5, -.75); armR.position.set(6.82 + 7 * (1 - arm), 7.5, -.75); slip.position.set(0, 6.72, .22 + 3 * (1 - arm)); bed.position.set(0, 6.72, -.9); bed.scale.x = Math.max(.01, arm);
+  const g = outCubic(seg(t, T.grow + .08, 4.0)); body.visible = g > 0; body.scale.z = Math.max(.001, g);
+  const jolt = since > 0 ? Math.exp(-5.5 * since) * Math.sin(21 * since) : 0, open = .53 * back(outCubic(seg(t, 3.72, 4.42)), .5) + .05 * jolt + step * .006 * Math.sin(beat + 1);
+  lid.rotation.z = open;
+  { const s = 11, bx = 6.9, by = 9.85, tx = -7.5 + s * Math.cos(open), ty = 9.93 + s * Math.sin(open), l = Math.hypot(tx - bx, ty - by); prop.visible = open > .12; prop.position.set((bx + tx) / 2, (by + ty) / 2, -3.6); prop.scale.y = l; prop.rotation.z = Math.atan2(ty - by, tx - bx) - Math.PI / 2; }
+  const dk = outCubic(seg(t, 3.95, 4.35)); desk.visible = open > .3; desk.rotation.x = -1.5 + 1.26 * dk - .05 * jolt;
+  legs.forEach((l, i) => { const p = back(outCubic(seg(t, 3.72 + i * .06, 4.1 + i * .06)), .4); l.visible = p > 0.01; l.scale.y = Math.max(.01, p); }); lyre.visible = t > 3.8; lyre.scale.y = Math.max(.01, outCubic(seg(t, 3.8, 4.2)));
+
+  /* the board, and the words under it */
+  H.visible = since > 0; const under = base - BOARD - thump * 1;
+  const strain = pulse(t, T.lift1, .16, .4) + pulse(t, T.lift2, .16, .42);
+  H.rotation.z = sway * .35; board.scale.x = Math.max(.01, outQuint(seg(t, T.hit, T.hit + .3))); board.position.y = under + BOARD / 2;
+  const r1 = under - PAD - c1, r2 = r1 - GAP - c2;
+  h1.forEach(m => { const mid = 1 - Math.abs(m.position.x) / (WIDE / 2); m.position.y = r1 - bob + step * .045 * Math.max(0, Math.sin(beat + m.position.x * .9)) - .02 * step; m.scale.y = e1 * (1 - .035 * strain * mid); });
+  h2.forEach(m => { const mid = 1 - Math.abs(m.position.x) / (WIDE / 2); m.position.y = r2 - bob + step * .1 * Math.max(0, Math.sin(beat + Math.PI + m.position.x * .9)); m.scale.y = e2 * (1 - .035 * strain * mid); });
+
+  /* camera */
+  const tgt = v3(-5.5, Y0 + 1, 0).lerp(v3(-.42, Y0 + .1, 0), pull); let dist = lerp(12.6, 20.4, pull) - .5 * seg(t, 1.1, 2.4), az = lerp(-.34, -.1, pull) + .05 * seg(t, 1.1, 2.4), el = lerp(-.1, .02, pull);
+  tgt.lerp(W1, dive); dist = xlerp(dist, 9.3, dive); az = lerp(az, 0, dive); el = lerp(el, 0, dive);
+  const low = smooth(seg(t, 4.2, 4.66)) * (1 - smooth(seg(t, 4.85, 5.75))), end = seg(t, 5.5, 8);
+  tgt.lerp(v3(0, lerp(5.3, 3.75, low), -.8), zoom); dist = xlerp(dist, lerp(23.4, 18, low) - .5 * end, zoom); az = lerp(az, lerp(.12, -.07, smooth(seg(t, 4.2, 8))), zoom); el = lerp(el, .105, zoom);
+  if (since > 0) tgt.y += .2 * Math.exp(-7 * since) * Math.sin(34 * since);
+  camera.position.set(tgt.x + Math.sin(az) * Math.cos(el) * dist, tgt.y + Math.sin(el) * dist, tgt.z + Math.cos(az) * Math.cos(el) * dist); camera.lookAt(tgt);
+  const sx = -6 + 1.4 * Math.sin(t * .55);
+  const shade = 1 - .85 * smooth(seg(t, 3.12, 3.3)) * (1 - smooth(seg(t, 3.55, 4.0))); // keeps the growing body from darkening the keyboard
+  suns.forEach(l => { const [x, y] = l.userData.o; l.shadow.intensity = shade; l.target.position.copy(tgt); l.position.set(tgt.x + sx + x * 1.5, tgt.y + 15 + y, tgt.z + 13 + y * 1.5); });
+
+  const lx = 38 + 14 * Math.sin(t * .55 - .6), ly = lerp(34, 40, zoom);
+  light.style.background = `radial-gradient(1500px 1050px at ${lx.toFixed(3)}% ${ly.toFixed(3)}%, #5b95ff 0%, #3577ee 45%, #1f5bd0 100%)`;
+  const f = Math.floor(t * 30 + 1e-6); grain.style.backgroundPosition = `${Math.floor(rand(f) * 256)}px ${Math.floor(rand(f + 500) * 256)}px`;
+  renderer.render(scene, camera);
+};
+
+if (!location.search.includes('still')) {
+  const stage = document.getElementById('stage'), fit = () => { const k = Math.min(innerWidth / 1920, innerHeight / 1080); stage.style.transform = `translate(${(innerWidth - 1920 * k) / 2}px,${(innerHeight - 1080 * k) / 2}px) scale(${k})`; };
+  addEventListener('resize', fit); fit(); let t0; const go = n => { t0 ??= n; window.seek((n - t0) / 1000 % FILM.seconds); requestAnimationFrame(go); }; requestAnimationFrame(go);
+} else window.seek(0);
+</script>
+</body>
+</html>

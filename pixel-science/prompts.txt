@@ -1,0 +1,37 @@
+Pixel Science
+
+Replace the entire topic and shot description in 4, then tailor the feedback in 6. Use a fresh project for each idea. The examples run with no AI account. For new scenes use your own coding assistant. Prompt 8 is optional. Substitute your finished clips and posting dates. Connect Motion Reel to your assistant to check your calendar.
+
+1. Check setup
+Read SKILL.md in this folder. Check for Node and FFmpeg. Walk me through anything missing and ask before installing. Run node studio.cjs check. Only tell me “Ready to render” if it passes. Keep everything local.
+
+2. Run Paper Cut
+Make a vertical 8-bit animation about why paper cuts hurt. Show the same paper cut twice. First, show the paper nicking a finger. Then replay it in slow motion from under the skin.
+
+Use the finished example for this test. Run node studio.cjs render paper and show me the MP4. Leave the source files alone.
+
+3. Find an idea
+Give me three everyday actions that would make great silent pixel animations. For each, give me a question, the opening shot and what we would see inside. Include one reliable source for each explanation. Flag anything you cannot verify. Wait for my pick.
+
+4. Draw three frames
+Topic: Why does popcorn pop?
+
+Read SKILL.md. Check the science and give me the source. Plan a vertical 12-second pixel animation. Show a kernel in a hot pan, then a cutaway with pressure building, then the kernel popping.
+
+Make a new scene in scripts/mine.cjs using the pixel tools. Leave the examples alone. Run node studio.cjs stills mine and show me the board. Stop after the three pictures.
+
+5. Animate a silent preview
+Animate the approved board in scripts/mine.cjs. Show the event in the first second, replay it in slow motion from inside, then return to the original camera. Use short labels tied to moving details. Keep it silent. Run node studio.cjs preview mine. Show me the preview.
+
+6. Fix one moment
+Keep the rest of my preview the same. Split the shell first. Let the starch push through the crack. Then send the kernel up in the air. Make sure I can see the split on my phone. Run node studio.cjs preview mine again and show me both versions.
+
+7. Add sound and export
+Create original sound effects in the audio function. Line up each impact with the frame that causes it. Leave space around the main sound. Run node studio.cjs render mine. Check that the MP4 is vertical, 1080 × 1920 at 30 fps, has stereo sound and plays to the end. Show me the output path. Do not post it.
+
+8. Plan your posts
+Use Motion Reel to plan Paper Cut for today and Popcorn for tomorrow. Write captions for TikTok, Instagram Reels, YouTube Shorts and Facebook Reels. Add a title for each Short.
+
+Ask which files and brand accounts to use and confirm my time zone. Check for conflicts and suggest open times. Flag missing files or connections. If a platform is unavailable, leave it out and tell me.
+
+Show me a preview with each video, account, caption, date and local time. Wait for my approval before uploading, scheduling or publishing anything.

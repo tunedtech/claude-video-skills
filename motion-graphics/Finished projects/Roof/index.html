@@ -1,0 +1,415 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>We find the leak before the rain does.</title>
+<style>
+@font-face{font-family:Inter;font-weight:800;src:url(fonts/inter-800.woff2) format('woff2')}
+html,body{margin:0;height:100%;background:#1b2b2a;overflow:hidden}
+#stage{position:absolute;left:0;top:0;width:1920px;height:1080px;transform-origin:0 0;overflow:hidden}
+#stage canvas{position:absolute;inset:0;width:1920px;height:1080px;display:block}
+#vig,#grain{position:absolute;inset:0;pointer-events:none}
+#vig{background:radial-gradient(ellipse at 50% 48%,transparent 55%,rgba(8,20,24,.38) 100%)}
+#grain{inset:-256px;opacity:.07;mix-blend-mode:overlay}
+</style>
+</head>
+<body>
+<div id="stage"><div id="vig"></div><div id="grain"></div></div>
+<script type="module">
+import * as THREE from './three.module.js';
+
+window.FILM = { width: 1920, height: 1080, seconds: 8 };
+
+// ---------- timing: everything in the film hangs off these ----------
+const T = { line2: 1.25, ring: 2.2, dive: 2.65, tileIn: 2.95, land: 3.55, hit: 3.95, pull: 4.12, rain: 4.15 };
+
+// ---------- helpers ----------
+const clamp = (x, a = 0, b = 1) => Math.min(b, Math.max(a, x));
+const lerp = (a, b, k) => a + (b - a) * k;
+const prog = (t, a, d) => clamp((t - a) / d);
+const outCubic = k => 1 - (1 - k) ** 3;
+const outQuint = k => 1 - (1 - k) ** 5;
+const inOut = k => k < .5 ? 8 * k ** 4 : 1 - 8 * (1 - k) ** 4;
+const inOut2 = k => k < .5 ? 4 * k ** 3 : 1 - 4 * (1 - k) ** 3;
+const smooth = (a, b, x) => { const k = clamp((x - a) / (b - a)); return k * k * (3 - 2 * k); };
+const hash = n => { const s = Math.sin(n * 127.1 + 311.7) * 43758.5453; return s - Math.floor(s); };
+
+// ---------- roof layout. x = along the roof, y = up the slope, z = off the surface ----------
+const W = 2, EXPO = 1.6, LEN = 2.15, THICK = .16, TILT = -.1;
+const EM = 5.2, LEAD = EXPO * 3;
+const PITCH = 35 * Math.PI / 180;
+const UP = new THREE.Vector3(0, Math.sin(PITCH), Math.cos(PITCH)); // straight up in the real world
+const ROW_TOP = 6, ROW_BOTTOM = -13, COLS = 38;
+const RIDGE = ROW_TOP * EXPO + EXPO / 2 + .5;
+
+await document.fonts.load('800 100px Inter');
+
+// The sentence, as paint on the roof
+const LINES = ['We find', 'the leak before', 'the rain does.'];
+const TW = 48, TH = 16, TPX = 8192 / TW;
+const cv = document.createElement('canvas'); cv.width = 8192; cv.height = Math.round(TH * TPX);
+const g = cv.getContext('2d');
+g.fillStyle = '#000'; g.fillRect(0, 0, cv.width, cv.height);
+g.font = `800 ${EM * TPX}px Inter`; g.letterSpacing = `${-.035 * EM * TPX}px`; g.fillStyle = '#fff';
+const wide = s => g.measureText(s).width / TPX;
+// Slide the text so the stem of the "l" sits dead center on one shingle
+const lineW = Math.max(...LINES.map(wide));
+let left = -lineW / 2;
+const lMid = () => left + wide('the ') + (wide('l') + .035 * EM) / 2;
+const HX = Math.round(lMid() / W) * W;         // the missing shingle, middle row, whole column
+left += HX - lMid();
+const CAP = .727 * EM;
+const baseline = i => (1 - i) * LEAD - CAP / 2;
+LINES.forEach((s, i) => g.fillText(s, (left + TW / 2) * TPX, (TH / 2 - baseline(i)) * TPX));
+const paint = new THREE.CanvasTexture(cv);
+paint.generateMipmaps = true; paint.minFilter = THREE.LinearMipmapLinearFilter; paint.anisotropy = 16;
+const xFindEnd = left + wide('We find'), xLeakEnd = left + wide('the leak') + .4;
+
+// ---------- renderer ----------
+const stage = document.getElementById('stage');
+const renderer = new THREE.WebGLRenderer({ antialias: true, preserveDrawingBuffer: true });
+renderer.setPixelRatio(1); renderer.setSize(1920, 1080, false);
+renderer.shadowMap.enabled = true; renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+renderer.toneMapping = THREE.NoToneMapping;
+stage.prepend(renderer.domElement);
+const scene = new THREE.Scene();
+const cam = new THREE.PerspectiveCamera(35, 16 / 9, .1, 400);
+
+// Soft sky light for reflections
+{
+  const s = new THREE.Scene();
+  const m = new THREE.Mesh(new THREE.SphereGeometry(50, 32, 16), new THREE.ShaderMaterial({ side: THREE.BackSide,
+    vertexShader: 'varying vec3 p; void main(){ p = normalize(position); gl_Position = projectionMatrix*modelViewMatrix*vec4(position,1.); }',
+    fragmentShader: `varying vec3 p; void main(){ float h = dot(p, vec3(0.,${UP.y.toFixed(3)},${UP.z.toFixed(3)}));
+      vec3 c = mix(vec3(.10,.14,.14), vec3(.62,.74,.82), smoothstep(-.15,.7,h));
+      c += vec3(2.6,2.4,2.1)*smoothstep(.93,.98,dot(p,normalize(vec3(-.6,.35,.7)))); gl_FragColor = vec4(c,1.); }` }));
+  s.add(m);
+  const pm = new THREE.PMREMGenerator(renderer);
+  scene.environment = pm.fromScene(s, .02).texture;
+}
+
+const sun = new THREE.DirectionalLight('#ffedd2', 2.75);
+sun.castShadow = true; sun.shadow.mapSize.set(4096, 4096); sun.shadow.bias = -.0006; sun.shadow.normalBias = .02;
+scene.add(sun, sun.target);
+const fill = new THREE.HemisphereLight('#cfe4ea', '#2a3a34', .6); fill.position.copy(UP); scene.add(fill);
+
+// ---------- materials ----------
+const U = { paint: { value: paint }, cloud: { value: 60 }, wet: { value: 0 } };
+const GLSL_CLOUD = `float cloudAt(vec3 w){ float c = w.x*.8 + w.y*.6 + sin(w.y*.35)*1.6 + sin(w.x*.23+1.)*1.4; return smoothstep(uCloud-5., uCloud+5., c); }`;
+
+function roofMaterial({ color, painted = 'back', cloud = 1, rough = .86, grain = 1, paintOn = true }) {
+  const m = new THREE.MeshStandardMaterial({ color, roughness: rough, metalness: 0, envMapIntensity: .36 });
+  m.onBeforeCompile = s => {
+    s.uniforms.uPaint = U.paint; s.uniforms.uCloud = U.cloud; s.uniforms.uWet = U.wet;
+    s.vertexShader = s.vertexShader
+      .replace('#include <common>', `#include <common>
+        ${paintOn ? 'attribute vec3 aHome;' : ''}
+        varying vec2 vRoof; varying float vFace; varying float vSeed; varying vec3 vW;`)
+      .replace('#include <project_vertex>', `#include <project_vertex>
+        ${paintOn ? `vFace = normal.z; vSeed = aHome.z;
+        vRoof = aHome.xy + vec2(position.x, ${painted === 'back' ? '-position.y' : 'position.y'});` : 'vFace = 0.; vSeed = 0.; vRoof = position.xy;'}
+        vec4 ww = vec4(transformed, 1.);
+        #ifdef USE_INSTANCING
+          ww = instanceMatrix * ww;
+        #endif
+        vW = (modelMatrix * ww).xyz;`);
+    s.fragmentShader = s.fragmentShader
+      .replace('#include <common>', `#include <common>
+        uniform sampler2D uPaint; uniform float uCloud, uWet;
+        varying vec2 vRoof; varying float vFace; varying float vSeed; varying vec3 vW; float gPaint;
+        ${GLSL_CLOUD}
+        float h21(vec2 p){ p = fract(p*vec2(123.34,456.21)); p += dot(p,p+45.32); return fract(p.x*p.y); }
+        float vn(vec2 p){ vec2 i=floor(p), f=fract(p); f=f*f*(3.-2.*f); return mix(mix(h21(i),h21(i+vec2(1,0)),f.x),mix(h21(i+vec2(0,1)),h21(i+vec2(1,1)),f.x),f.y); }`)
+      .replace('#include <color_fragment>', `#include <color_fragment>
+        float px = fwidth(vRoof.x) + fwidth(vRoof.y);
+        float fine = 1. - smoothstep(.02, .09, px);
+        float grit = mix(.5, vn(vRoof*26. + vSeed*91.), fine);
+        float broad = vn(vRoof*vec2(1.6,.9) + vSeed*37.);
+        diffuseColor.rgb *= 1. + ${grain.toFixed(2)}*((grit-.5)*.42 + (broad-.5)*.22);
+        gPaint = 0.;
+        ${paintOn ? `if (${painted === 'back' ? 'vFace < -.5' : 'vFace > .5'}) {
+          vec2 uv = vRoof / vec2(${TW}., ${TH}.) + .5;
+          float a = texture2D(uPaint, uv).r;
+          float e = clamp(fwidth(a)*.75, .04, .5);
+          a = smoothstep(.5-e, .5+e, a) * step(0.,uv.x)*step(uv.x,1.)*step(0.,uv.y)*step(uv.y,1.);
+          a *= 1. - fine*.13*smoothstep(.74,.9,grit);
+          gPaint = a;
+          diffuseColor.rgb = mix(diffuseColor.rgb, vec3(.93,.86,.73)*(1.+(broad-.5)*.08), a);
+        }` : ''}
+        diffuseColor.rgb *= mix(1., mix(.72,.97,gPaint), uWet*cloudAt(vW));`)
+      .replace('#include <roughnessmap_fragment>', `#include <roughnessmap_fragment>
+        roughnessFactor = mix(roughnessFactor, .5, uWet*cloudAt(vW)*(1.-gPaint*.6));`)
+      .replace('#include <opaque_fragment>', `
+        outgoingLight *= mix(vec3(1.), mix(vec3(.56,.68,.80), vec3(.90,.97,1.04), gPaint), cloudAt(vW)*${cloud.toFixed(2)});
+        #include <opaque_fragment>`);
+  };
+  m.customProgramCacheKey = () => [painted, cloud, grain, paintOn].join();
+  return m;
+}
+
+// ---------- shingles ----------
+function slab(w, l, th, r = .07, b = .025) {
+  const s = new THREE.Shape(), x = w / 2 - b, y = l / 2 - b;
+  s.moveTo(-x + r, -y); s.lineTo(x - r, -y); s.quadraticCurveTo(x, -y, x, -y + r); s.lineTo(x, y - r); s.quadraticCurveTo(x, y, x - r, y);
+  s.lineTo(-x + r, y); s.quadraticCurveTo(-x, y, -x, y - r); s.lineTo(-x, -y + r); s.quadraticCurveTo(-x, -y, -x + r, -y);
+  const e = new THREE.ExtrudeGeometry(s, { depth: th - 2 * b, bevelThickness: b, bevelSize: b, bevelSegments: 2, curveSegments: 3 });
+  e.translate(0, 0, -(th - 2 * b) / 2); return e;
+}
+const tileGeo = slab(W - .06, LEN, THICK);
+const tiles = [];
+for (let r = ROW_BOTTOM; r <= ROW_TOP; r++) for (let c = 0; c < COLS; c++) {
+  const x = (c - COLS / 2) * W + (Math.abs(r) % 2 ? W / 2 : 0), y = r * EXPO;
+  const loose = r === 0 && Math.abs(x - HX) < .1; // the broken one over the leak
+  const seed = hash(r * 71 + c * 13 + 5), dist = Math.hypot(x - HX, y);
+  // When this shingle turns over
+  let flip;
+  if (r >= 2 && r <= 4 && x < xFindEnd + 1.5) flip = -.62 + (x - left) / 17 + (4 - r) * .05 + seed * .05;
+  else if (r >= -1 && r <= 1 && x < xLeakEnd) flip = T.line2 + .02 + (x - left) / 33 + (1 - r) * .05 + seed * .05;
+  else flip = T.hit + .1 + dist / 31 + seed * .06;
+  tiles.push({ x, y, cy: y + (LEN - EXPO) / 2, seed, dist, flip, loose });
+}
+const home = new Float32Array(tiles.length * 3);
+const roof = new THREE.InstancedMesh(tileGeo.clone(), roofMaterial({ color: '#ffffff' }), tiles.length);
+const SHADES = ['#2f6157', '#2a574f', '#376a5d', '#264e49', '#31645c'].map(c => new THREE.Color(c));
+tiles.forEach((k, i) => { home.set([k.x, k.cy, k.seed], i * 3); roof.setColorAt(i, SHADES[Math.floor(k.seed * 4.999)]); });
+roof.geometry.setAttribute('aHome', new THREE.InstancedBufferAttribute(home, 3));
+roof.castShadow = roof.receiveShadow = true; roof.frustumCulled = false; scene.add(roof);
+
+// The new shingle
+const HCY = (LEN - EXPO) / 2;
+const fixGeo = tileGeo.clone();
+fixGeo.setAttribute('aHome', new THREE.BufferAttribute(new Float32Array(Array.from({ length: fixGeo.attributes.position.count }, () => [HX, HCY, .3]).flat()), 3));
+const fix = new THREE.Mesh(fixGeo, roofMaterial({ color: '#ff5a14', painted: 'front', cloud: .35, grain: .5, rough: .7 }));
+fix.castShadow = fix.receiveShadow = true; scene.add(fix);
+
+// Boards under the shingles, with the hole in them
+{
+  const c = document.createElement('canvas'); c.width = c.height = 1024; const x = c.getContext('2d');
+  x.fillStyle = '#8a6440'; x.fillRect(0, 0, 1024, 1024);
+  for (let i = 0; i < 420; i++) { x.fillStyle = `rgba(${hash(i) > .5 ? '40,22,8' : '214,170,118'},${.05 + hash(i + 900) * .12})`; x.fillRect(hash(i + 50) * 1024 - 200, hash(i + 77) * 1024, 300 + hash(i + 3) * 700, 1 + hash(i + 8) * 4); }
+  x.fillStyle = '#1c1008'; for (const y of [250, 505, 770]) x.fillRect(0, y, 1024, 12);
+  const blot = (rad, jag, seed) => { x.beginPath(); for (let i = 0; i <= 44; i++) { const a = i / 44 * Math.PI * 2, q = rad * (1 + (hash((i % 44) + seed) - .5) * jag); x.lineTo(512 + Math.cos(a) * q * 1.25, 512 + Math.sin(a) * q * .82); } x.fill(); };
+  x.fillStyle = 'rgba(30,16,8,.35)'; blot(360, .16, 10); x.fillStyle = 'rgba(24,12,6,.55)'; blot(300, .22, 60); x.fillStyle = '#050404'; blot(225, .5, 200);
+  const tx = new THREE.CanvasTexture(c); tx.colorSpace = THREE.SRGBColorSpace; tx.anisotropy = 16;
+  const m = roofMaterial({ color: '#ffffff', paintOn: false, grain: .3 }); m.map = tx; m.envMapIntensity = 0; m.roughness = 1;
+  const deck = new THREE.Mesh(new THREE.PlaneGeometry(3.4, 3.4), m); deck.position.set(HX, .1, -.13); deck.receiveShadow = true; scene.add(deck);
+  const under = new THREE.Mesh(new THREE.PlaneGeometry(90, 40), new THREE.MeshBasicMaterial({ color: '#0d1615' })); under.position.set(0, RIDGE - 20, -.3); scene.add(under);
+}
+
+// Ridge along the top, and a chimney
+{
+  const n = 44, geo = new THREE.CylinderGeometry(.62, .7, 1.95, 18, 1, false); geo.rotateZ(Math.PI / 2);
+  const cap = new THREE.InstancedMesh(geo, roofMaterial({ color: '#ffffff', paintOn: false, grain: .6 }), n), m = new THREE.Matrix4();
+  for (let i = 0; i < n; i++) { m.makeTranslation((i - n / 2) * 1.8, RIDGE, -.15); cap.setMatrixAt(i, m); cap.setColorAt(i, SHADES[Math.floor(hash(i + 400) * 4.99)]); }
+  cap.castShadow = cap.receiveShadow = true; cap.frustumCulled = false; scene.add(cap);
+
+  const c = document.createElement('canvas'); c.width = 512; c.height = 512; const x = c.getContext('2d');
+  x.fillStyle = '#b9a88f'; x.fillRect(0, 0, 512, 512);
+  for (let r = 0; r < 12; r++) for (let q = -1; q < 5; q++) { const v = hash(r * 9 + q + 30); x.fillStyle = `rgb(${150 + v * 34},${84 + v * 20},${62 + v * 14})`; x.fillRect(q * 112 + (r % 2) * 56 + 4, r * 42.7 + 3, 104, 36.7); }
+  const tx = new THREE.CanvasTexture(c); tx.colorSpace = THREE.SRGBColorSpace; tx.anisotropy = 8;
+  const brick = roofMaterial({ color: '#ffffff', paintOn: false, grain: .3 }); brick.map = tx;
+  const ch = new THREE.Group(); ch.quaternion.setFromUnitVectors(new THREE.Vector3(0, 1, 0), UP);
+  const body = new THREE.Mesh(new THREE.BoxGeometry(3.4, 7, 3), brick), top = new THREE.Mesh(new THREE.BoxGeometry(4.1, .5, 3.7), roofMaterial({ color: '#c9c3b4', paintOn: false, grain: .4 }));
+  body.position.y = .6; top.position.y = 4.3;
+  for (const o of [body, top]) { o.castShadow = o.receiveShadow = true; ch.add(o); }
+  ch.position.set(13.5, 8.6, 0); scene.add(ch);
+}
+
+// Sky
+const sky = new THREE.Mesh(new THREE.PlaneGeometry(2, 2), new THREE.ShaderMaterial({ depthWrite: false, depthTest: false, uniforms: { t: { value: 0 }, storm: { value: 0 } },
+  vertexShader: 'varying vec2 u; void main(){ u = uv; gl_Position = vec4(position.xy, 1., 1.); }',
+  fragmentShader: `varying vec2 u; uniform float t, storm;
+    float h(vec2 p){ p = fract(p*vec2(123.34,456.21)); p += dot(p,p+45.32); return fract(p.x*p.y); }
+    float n(vec2 p){ vec2 i=floor(p), f=fract(p); f=f*f*(3.-2.*f); return mix(mix(h(i),h(i+vec2(1,0)),f.x),mix(h(i+vec2(0,1)),h(i+vec2(1,1)),f.x),f.y); }
+    float fb(vec2 p){ float a=0., w=.5; for(int i=0;i<5;i++){ a+=w*n(p); p=p*2.03+7.1; w*=.5; } return a; }
+    void main(){ vec2 p = u*vec2(5.,7.) + vec2(t*.22,0.); float c = fb(p + fb(p*1.3)*.9);
+      vec3 day = mix(vec3(.62,.79,.85), vec3(.95,.93,.87), smoothstep(.45,.75,c));
+      vec3 bad = mix(vec3(.21,.28,.33), vec3(.50,.58,.62), smoothstep(.3,.75,c));
+      gl_FragColor = vec4(mix(day,bad,storm),1.); }` }));
+sky.renderOrder = -10; sky.frustumCulled = false; scene.add(sky);
+
+// ---------- the ring that marks the leak, then squares up into the new shingle ----------
+const RN = 160, ringGeo = new THREE.BufferGeometry(), ringPos = new Float32Array((RN + 1) * 6), ringIdx = [];
+for (let i = 0; i < RN; i++) ringIdx.push(i * 2, i * 2 + 1, i * 2 + 2, i * 2 + 1, i * 2 + 3, i * 2 + 2);
+ringGeo.setAttribute('position', new THREE.BufferAttribute(ringPos, 3)); ringGeo.setIndex(ringIdx);
+const ring = new THREE.Mesh(ringGeo, new THREE.MeshBasicMaterial({ color: '#ff5a14', side: THREE.DoubleSide })); ring.frustumCulled = false; scene.add(ring);
+
+// ---------- water ----------
+const WATER_V = `varying vec3 n, v; void main(){ vec4 p = vec4(position,1.); vec3 q = normal;
+  #ifdef USE_INSTANCING
+    p = instanceMatrix*p; q = mat3(instanceMatrix)*q;
+  #endif
+  vec4 m = modelViewMatrix*p; n = normalMatrix*q; v = -m.xyz; gl_Position = projectionMatrix*m; }`;
+// A drop shows the world upside down: bright sky low, dark roof high, with a crisp highlight
+const WATER_F = `varying vec3 n, v; uniform float thin; void main(){ vec3 N = normalize(n), E = normalize(v); if (dot(N,E) < 0.) N = -N;
+  float f = pow(1.-max(dot(N,E),0.), 2.4), y = N.y + N.x*.25;
+  vec3 c = mix(vec3(.90,.97,1.), vec3(.05,.20,.22), smoothstep(-.55,.45,y));
+  c = mix(c, vec3(.70,.86,.92), smoothstep(.45,1.,f)*.8);
+  float s = smoothstep(.955,.975,dot(N,normalize(vec3(-.45,.62,.65)))) + .5*smoothstep(.93,.97,dot(N,normalize(vec3(.45,-.5,.72))));
+  float a = mix(mix(.72,.97,f), .2+.6*f, step(.001,thin)); s *= mix(1., .35, step(.001,thin)); if (thin > 0.) { a *= thin; s *= thin; }
+  gl_FragColor = vec4(c + s, clamp(a+s,0.,1.)); }`;
+const waterMat = thin => new THREE.ShaderMaterial({ vertexShader: WATER_V, fragmentShader: WATER_F, uniforms: { thin: { value: thin } }, transparent: true, side: thin ? THREE.DoubleSide : THREE.FrontSide, depthWrite: !thin });
+const water = waterMat(0);
+const dropGeo = new THREE.SphereGeometry(1, 64, 48);
+{ const p = dropGeo.attributes.position; for (let i = 0; i < p.count; i++) { const y = p.getY(i); if (y > 0) { const k = 1 - .42 * y ** 1.6; p.setXYZ(i, p.getX(i) * k, y * 1.32, p.getZ(i) * k); } } dropGeo.computeVertexNormals(); }
+const drop = new THREE.Mesh(dropGeo, water); drop.castShadow = true; scene.add(drop);
+const qUp = new THREE.Quaternion().setFromUnitVectors(new THREE.Vector3(0, 1, 0), UP);
+const NB = 64, bits = new THREE.InstancedMesh(new THREE.SphereGeometry(1, 16, 12), water, NB); bits.frustumCulled = false; bits.castShadow = true; scene.add(bits);
+
+// The crown that jumps up when the drop bursts
+const CA = 288, CR = 14, crownGeo = new THREE.BufferGeometry(), crownPos = new Float32Array((CA + 1) * CR * 3), crownIdx = [];
+for (let j = 0; j < CR - 1; j++) for (let i = 0; i < CA; i++) { const a = j * (CA + 1) + i, b = a + CA + 1; crownIdx.push(a, a + 1, b, a + 1, b + 1, b); }
+crownGeo.setAttribute('position', new THREE.BufferAttribute(crownPos, 3)); crownGeo.setIndex(crownIdx);
+const crown = new THREE.Mesh(crownGeo, waterMat(1)); crown.frustumCulled = false; scene.add(crown);
+
+const NR = 920;
+const rain = new THREE.InstancedMesh(new THREE.CylinderGeometry(.018, .03, 1, 5), new THREE.MeshBasicMaterial({ color: '#dcebf0', transparent: true, opacity: .5, depthWrite: false }), NR); rain.frustumCulled = false; scene.add(rain);
+const pops = new THREE.InstancedMesh(new THREE.RingGeometry(.86, 1, 28), new THREE.MeshBasicMaterial({ color: '#e6f2f5', transparent: true, opacity: .34, depthWrite: false }), NR); pops.frustumCulled = false; scene.add(pops);
+const NS = NR * 3, spit = new THREE.InstancedMesh(new THREE.SphereGeometry(1, 6, 5), new THREE.MeshBasicMaterial({ color: '#e6f2f5', transparent: true, opacity: .8 }), NS); spit.frustumCulled = false; scene.add(spit);
+const FALL = UP.clone().multiplyScalar(-1).add(new THREE.Vector3(-.13, 0, 0)).normalize();
+const qFall = new THREE.Quaternion().setFromUnitVectors(new THREE.Vector3(0, 1, 0), FALL.clone().negate());
+
+// ---------- camera: each move adds onto the one before it ----------
+//               x    y    z   dist tilt yaw roll
+const POSES = [[left + 5.5, 4.4, 0, 12.5, 44, -30, -7],
+  [left + 9.6, 4.5, 0, 20.5, 27, -9, -3],
+  [left + 10.6, .1, 0, 21.5, 26, 9, 2],
+  [HX + .1, .35, .75, 8.4, 57, 24, 3],
+  [left + lineW / 2, .9, 0, 41, 33, 0, 0]];
+const pullEase = k => k < .3 ? .21 * (k / .3) ** 2 : .21 + .79 * (1 - (1 - (k - .3) / .7) ** 3);
+const MOVES = [[-.55, 1.75, outCubic], [T.line2, .95, inOut], [T.dive, .75, inOut], [T.pull, 1.35, pullEase]];
+
+const M = new THREE.Matrix4(), Q = new THREE.Quaternion(), E = new THREE.Euler(), P = new THREE.Vector3(), S = new THREE.Vector3(), V = new THREE.Vector3();
+const HIDE = new THREE.Matrix4().makeScale(0, 0, 0);
+const grainEl = document.getElementById('grain');
+{ const c = document.createElement('canvas'); c.width = c.height = 256; const x = c.getContext('2d'), d = x.createImageData(256, 256); for (let i = 0; i < 65536; i++) { const v = hash(i * 1.37) * 255; d.data.set([v, v, v, 255], i * 4); } x.putImageData(d, 0, 0); grainEl.style.backgroundImage = `url(${c.toDataURL()})`; }
+
+function draw(t) {
+  // camera
+  const p = POSES[0].map((v, i) => i === 3 ? Math.log(v) : v);
+  MOVES.forEach(([a, d, e], n) => { const k = e(prog(t, a, d)); for (let i = 0; i < 7; i++) { const f = i === 3 ? Math.log : v => v; p[i] += (f(POSES[n + 1][i]) - f(POSES[n][i])) * k; } });
+  const dist = Math.exp(p[3]) * (1 - .012 * (t - 4));
+  const thump = t > T.land ? Math.exp(-(t - T.land) * 13) * Math.sin((t - T.land) * 60) : 0;
+  const tilt = (p[4] + Math.sin(t * .8) * .8) * Math.PI / 180, yaw = (p[5] + (t - 6) * 1.1) * Math.PI / 180;
+  const tx = p[0], ty = p[1], tz = p[2] + thump * .045;
+  cam.position.set(tx + Math.sin(yaw) * dist, ty - Math.sin(tilt) * Math.cos(yaw) * dist, tz + Math.cos(tilt) * Math.cos(yaw) * dist);
+  const roll = p[6] * Math.PI / 180; cam.up.set(Math.sin(roll), Math.cos(roll), .35).normalize();
+  cam.lookAt(tx, ty, tz); cam.updateMatrixWorld();
+
+  // light
+  U.cloud.value = lerp(46, -52, smooth(2.2, 5.1, t));
+  U.wet.value = smooth(4.2, 5.8, t);
+  sky.material.uniforms.t.value = t; sky.material.uniforms.storm.value = smooth(2.4, 4.6, t);
+  sun.intensity = lerp(2.75, 2.35, smooth(3, 5, t));
+  sun.target.position.set(tx, ty, 0); sun.target.updateMatrixWorld();
+  sun.position.set(tx - 27 + t * 1.1, ty + 15, 19 + Math.sin(t * .7) * 1.5);
+  const half = Math.max(9, dist * .82), sc = sun.shadow.camera; sc.left = sc.bottom = -half; sc.right = sc.top = half; sc.near = 1; sc.far = 90; sc.updateProjectionMatrix();
+
+  // shingles
+  tiles.forEach((k, i) => {
+    if (k.loose) { // lifts with the wave, breaks away and tumbles down the slope
+      const s = t - k.flip - .06, u = Math.max(0, s), go = Math.max(0, s - .2);
+      if (s > 1.1) return roof.setMatrixAt(i, HIDE);
+      E.set(TILT + .75 * smooth(0, .22, u) - go * 1.9, go * 1.1, go * 2.3);
+      return roof.setMatrixAt(i, M.compose(P.set(k.x + go * 1.6, k.cy - 15 * go * go, 1.15 * smooth(0, .25, u) + Math.abs(Math.sin(go * 6)) * .7), Q.setFromEuler(E), S.set(1, 1, 1)));
+    }
+    const f = prog(t, k.flip, .5), turn = f < .82 ? inOut2(f / .82) * 1.035 : 1.035 - .035 * smooth(.82, 1, f);
+    let z = Math.sin(Math.PI * clamp(f / .86)) * 1.25;
+    // neighbors jump when the new one lands, and again when the drop hits
+    for (const [when, amp] of [[T.land, .2], [T.hit, .09]]) { const s = t - when - k.dist / 26; if (s > 0) z += amp * Math.exp(-s * 9) * Math.sin(Math.min(s * 22, Math.PI)) * Math.exp(-k.dist / 6); }
+    E.set(TILT - Math.PI * turn, 0, (k.seed - .5) * .012);
+    M.compose(P.set(k.x, k.cy, z), Q.setFromEuler(E), S.set(1, 1, 1)); roof.setMatrixAt(i, M);
+  });
+  roof.instanceMatrix.needsUpdate = true;
+
+  // the new shingle: flies in, hovers below the gap, then slides up and seats
+  fix.visible = t > T.tileIn;
+  const a = outCubic(prog(t, T.tileIn, .42)), b = prog(t, T.land - .2, .2) ** 2.2;
+  const settle = t > T.land ? Math.exp(-(t - T.land) * 16) * Math.sin((t - T.land) * 34) * .05 : 0;
+  fix.position.set(HX + lerp(2.6, 0, a), HCY + lerp(-7.5, -1.25, a) + 1.25 * b, lerp(3.4, .62, a) - .62 * b + settle);
+  fix.rotation.set(TILT + lerp(-.9, .16, a) * (1 - b), lerp(.7, 0, a), lerp(-.8, 0, a));
+
+  // ring
+  const drawn = outQuint(prog(t, T.ring, .7)), sq = inOut2(prog(t, 3.12, .4));
+  ring.visible = drawn > 0 && t < T.land;
+  if (ring.visible) {
+    for (let i = 0; i <= RN; i++) {
+      const u = i / RN * drawn, an = Math.PI * .62 - u * Math.PI * 2.06, c = Math.cos(an), s = Math.sin(an);
+      const wob = 1 + .03 * Math.sin(an * 2 + 1) + .035 * u, R = 2.15 * wob;
+      const k = 1 / Math.pow(Math.abs(c) ** 14 + Math.abs(s * (W / EXPO)) ** 14, 1 / 14);
+      const ox = lerp(c * R, c * k * (W / 2 + .02), sq), oy = lerp(s * R, s * k * (W / 2 + .02), sq), l = Math.hypot(ox, oy);
+      const th = lerp(.105, .06, sq) * (.75 + .25 * Math.sin(an * 3 + .6)) * smooth(0, .03, u + .004) * (drawn > .98 ? smooth(0, .03, 1 - u + .006) : 1);
+      const zz = lerp(.34, .22, sq);
+      ringPos.set([HX + ox * (1 - th / l), oy * (1 - th / l), zz, HX + ox * (1 + th / l), oy * (1 + th / l), zz], i * 6);
+    }
+    ringGeo.attributes.position.needsUpdate = true;
+  }
+
+  // the drop
+  const left2 = T.hit - t; drop.visible = left2 > 0 && t > 2.4;
+  if (drop.visible) {
+    const r = .4, h = left2 * 2.5 + left2 * left2 * 1.7 + 2.6 * left2 ** 5 + r * .8, wb = Math.sin(t * 17) * .05;
+    drop.position.set(HX, .1, .1).addScaledVector(UP, h); drop.quaternion.copy(qUp); drop.scale.set(r * (1 + wb), r * (1 - wb), r * (1 + wb));
+  }
+  // the burst
+  const q = t - T.hit; bits.visible = q > 0 && q < 1.2;
+  if (bits.visible) {
+    for (let i = 0; i < NB; i++) {
+      const an = i * 2.39996, ringy = i < 40, sp = ringy ? 2.6 + hash(i) * 2.2 : 1 + hash(i) * 1.8, up = ringy ? 3 + hash(i + 70) * 2.6 : 4.5 + hash(i + 70) * 3.5;
+      P.set(HX + Math.cos(an) * (.25 + sp * q), .1 + Math.sin(an) * (.25 + sp * q), .12 + up * q).addScaledVector(UP, -7.5 * q * q);
+      const r = (.028 + hash(i + 140) ** 3 * .075) * smooth(.01, .06, q);
+      if (P.z < .02) { bits.setMatrixAt(i, HIDE); continue; }
+      const st = 1 + .9 * Math.exp(-q * 7); V.set(Math.cos(an) * sp, Math.sin(an) * sp, up - 12 * q).normalize();
+      Q.setFromUnitVectors(S.set(0, 1, 0), V);
+      M.compose(P, Q, V.set(r / Math.sqrt(st), r * st, r / Math.sqrt(st))); bits.setMatrixAt(i, M);
+    }
+    bits.instanceMatrix.needsUpdate = true;
+  }
+  crown.visible = q > 0 && q < .42;
+  if (crown.visible) {
+    const kk = q / .42, H = 1.0 * Math.sin(Math.PI * Math.min(1, kk ** .62)), R0 = .16 + .95 * kk ** .6;
+    crown.material.uniforms.thin.value = Math.max(.002, 1 - smooth(.4, .95, kk));
+    for (let j = 0; j < CR; j++) for (let i = 0; i <= CA; i++) {
+      const an = i / CA * Math.PI * 2, v = j / (CR - 1), spike = .66 + .3 * (.5 + .5 * Math.cos(an * 11 + .4)) ** 2.2 * (.7 + .3 * Math.sin(an * 3 + 1)) + .06 * Math.sin(an * 4);
+      const rr = R0 * (1 + .34 * v * v) + .015 * Math.sin(an * 9);
+      crownPos.set([HX + Math.cos(an) * rr, .1 + Math.sin(an) * rr, .1 + H * v * (v < .5 ? .8 : lerp(.8, spike * 1.25, (v - .5) * 2))], (j * (CA + 1) + i) * 3);
+    }
+    crownGeo.attributes.position.needsUpdate = true; crownGeo.computeVertexNormals();
+  }
+
+  // the rain
+  const on = t > T.rain; rain.visible = pops.visible = spit.visible = on;
+  if (on) {
+    for (let i = 0; i < NR; i++) {
+      const per = .75 + hash(i + 11) * .5, s = t - T.rain - hash(i + 23) * 1.3 + .1, cyc = Math.floor(s / per), f = s / per - cyc;
+      for (let j = 0; j < 3; j++) spit.setMatrixAt(i * 3 + j, HIDE);
+      if (s < 0) { rain.setMatrixAt(i, HIDE); pops.setMatrixAt(i, HIDE); continue; }
+      const id = i * 17.3 + cyc * 91.7, x = (hash(id) - .5) * 62, y = lerp(-13, RIDGE - 1, hash(id + 5.1));
+      const falls = .62, hh = (falls - f) * per * 44;
+      if (f < falls) { M.compose(P.set(x, y, .15).addScaledVector(FALL, -hh - .9), qFall, S.set(1, 1.5 + hash(i) * 1.1, 1)); rain.setMatrixAt(i, M); pops.setMatrixAt(i, HIDE); }
+      else { rain.setMatrixAt(i, HIDE); const k = clamp((f - falls) * per / .24), r = k >= 1 ? 0 : (.05 + .23 * outCubic(k)); M.compose(P.set(x, y, .26), Q.identity(), S.set(r, r * (1 - .3 * k), 1)); pops.setMatrixAt(i, M);
+        const w = (f - falls) * per;
+        if (w < .26) for (let j = 0; j < 3; j++) {
+          const an = hash(id + j * 3.3) * 6.283, v = .9 + hash(id + j) * .9, b = .055 * (1 - w / .3);
+          spit.setMatrixAt(i * 3 + j, M.compose(P.set(x + Math.cos(an) * v * w * 1.6, y + Math.sin(an) * v * w * 1.6, .2).addScaledVector(UP, (4.6 + v) * w - 21 * w * w), Q.identity(), S.set(b, b, b)));
+        }
+      }
+    }
+    rain.instanceMatrix.needsUpdate = spit.instanceMatrix.needsUpdate = pops.instanceMatrix.needsUpdate = true;
+  }
+
+  const fr = Math.floor(t * 30 + .001); grainEl.style.transform = `translate(${Math.floor(hash(fr) * 256)}px,${Math.floor(hash(fr + 500) * 256)}px)`;
+  renderer.render(scene, cam);
+}
+
+draw(0);
+window.seek = t => draw(clamp(t, 0, window.FILM.seconds));
+
+if (!location.search.includes('still')) {
+  const fit = () => { const s = Math.min(innerWidth / 1920, innerHeight / 1080); stage.style.transform = `translate(${(innerWidth - 1920 * s) / 2}px,${(innerHeight - 1080 * s) / 2}px) scale(${s})`; };
+  addEventListener('resize', fit); fit();
+  const t0 = performance.now(); (function loop() { draw(((performance.now() - t0) / 1000) % window.FILM.seconds); requestAnimationFrame(loop); })();
+}
+</script>
+</body>
+</html>

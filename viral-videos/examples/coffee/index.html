@@ -1,0 +1,749 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Zoom Out</title>
+<style>
+  html, body { margin: 0; height: 100%; background: #0b0604; overflow: hidden; }
+  canvas { display: block; width: 100vw; height: 100vh; object-fit: contain; }
+</style>
+</head>
+<body>
+<canvas id="film" width="1920" height="1080"></canvas>
+<script type="module">
+import * as THREE from '../../three.module.js';
+
+// ───────────────────────── The film ─────────────────────────
+// Every length is in real millimetres.
+//   cell inside the bean 0.026 · bean 11 x 7.6 x 4.6 · bag 130 x 74 x 235
+// The camera starts at the bottom of the bean's centre crease and backs
+// straight out of it. `d` is the distance from that starting point.
+const W = 1920, H = 1080, SECONDS = 12, FOV = 32;
+
+const DIST = [            // seconds, distance in mm
+  [0, 0.17],              // among the cells
+  [2, 0.44],
+  [4, 1.5],               // backing up the crease
+  [5.5, 3.8],             // out through the lips of the crease
+  [6.8, 12],              // the bean's face
+  [7.8, 36],              // one bean among many
+  [8.6, 115],
+  [9.5, 400],
+  [10.4, 715],            // the bag on the counter
+  [12, 775],              // still drifting, never frozen
+];
+const APERTURE = [[0.15, 6], [2, 8], [6, 12], [14, 20], [40, 26], [780, 30]]; // blur in px, by distance
+
+// ───────────────────────── Small maths ─────────────────────────
+const { PI, sin, cos, pow, abs, min, max, floor, sqrt, exp, log, hypot } = Math;
+const clamp = (x, a = 0, b = 1) => min(b, max(a, x));
+const mix = (a, b, t) => a + (b - a) * t;
+const smooth = (a, b, x) => { const t = clamp((x - a) / (b - a)); return t * t * (3 - 2 * t); };
+const smoother = (a, b, x) => { const t = clamp((x - a) / (b - a)); return t * t * t * (t * (t * 6 - 15) + 10); };
+
+// Smooth curve through the keys that never overshoots or reverses.
+function monotone(keys) {
+  const n = keys.length, x = keys.map(k => k[0]), y = keys.map(k => k[1]);
+  const s = [], m = [];
+  for (let i = 0; i < n - 1; i++) s.push((y[i + 1] - y[i]) / (x[i + 1] - x[i]));
+  m[0] = s[0]; m[n - 1] = s[n - 2];
+  for (let i = 1; i < n - 1; i++) m[i] = s[i - 1] * s[i] <= 0 ? 0 : 2 * s[i - 1] * s[i] / (s[i - 1] + s[i]);
+  return t => {
+    t = clamp(t, x[0], x[n - 1]);
+    let i = 0; while (i < n - 2 && t > x[i + 1]) i++;
+    const h = x[i + 1] - x[i], u = (t - x[i]) / h, u2 = u * u, u3 = u2 * u;
+    return (2 * u3 - 3 * u2 + 1) * y[i] + (u3 - 2 * u2 + u) * h * m[i] + (3 * u2 - 2 * u3) * y[i + 1] + (u3 - u2) * h * m[i + 1];
+  };
+}
+const logDist = monotone(DIST.map(([t, d]) => [t, log(d)]));
+const aperture = monotone(APERTURE.map(([d, k]) => [log(d), k]));
+
+// Seeded random numbers, so every load builds the same scene.
+let seed = 20231;
+const rnd = () => {
+  seed = (seed + 0x6D2B79F5) | 0;
+  let t = Math.imul(seed ^ (seed >>> 15), 1 | seed);
+  t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+  return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+};
+const span = (a, b) => a + (b - a) * rnd();
+
+// The same integer hash runs here and in the shaders, so drops of oil placed
+// from JavaScript sit exactly on the surface the shader draws.
+let hx = 0, hy = 0, hz = 0;
+function hash3(a, b, c) {
+  let x = (Math.imul(a + 4096, 1664525) + 1013904223) | 0;
+  let y = (Math.imul(b + 4096, 1664525) + 1013904223) | 0;
+  let z = (Math.imul(c + 4096, 1664525) + 1013904223) | 0;
+  x = (x + Math.imul(y, z)) | 0; y = (y + Math.imul(z, x)) | 0; z = (z + Math.imul(x, y)) | 0;
+  x ^= x >>> 16; y ^= y >>> 16; z ^= z >>> 16;
+  x = (x + Math.imul(y, z)) | 0; y = (y + Math.imul(z, x)) | 0; z = (z + Math.imul(x, y)) | 0;
+  hx = x; hy = y; hz = z;
+}
+function noise(x, y, z) {
+  const i = floor(x), j = floor(y), k = floor(z);
+  let u = x - i, v = y - j, w = z - k;
+  u = u * u * (3 - 2 * u); v = v * v * (3 - 2 * v); w = w * w * (3 - 2 * w);
+  const g = (a, b, c) => { hash3(i + a, j + b, k + c); return (hx & 65535) / 65535; };
+  return mix(mix(mix(g(0, 0, 0), g(1, 0, 0), u), mix(g(0, 1, 0), g(1, 1, 0), u), v),
+             mix(mix(g(0, 0, 1), g(1, 0, 1), u), mix(g(0, 1, 1), g(1, 1, 1), u), v), w);
+}
+const CELL = 0.026, PIT = 0.017;   // cell size and depth, mm
+function pore(x, y, z) {
+  x /= CELL; y /= CELL; z /= CELL;
+  const i = floor(x), j = floor(y), k = floor(z);
+  let f1 = 9, f2 = 9, id = 0;
+  for (let a = -1; a < 2; a++) for (let b = -1; b < 2; b++) for (let c = -1; c < 2; c++) {
+    hash3(i + a, j + b, k + c);
+    const p = i + a + (hx & 65535) / 65535 - x, q = j + b + (hy & 65535) / 65535 - y, r = k + c + (hz & 65535) / 65535 - z;
+    const e = p * p + q * q + r * r;
+    if (e < f1) { f2 = f1; f1 = e; id = ((hx >>> 16) & 255) / 255; } else if (e < f2) f2 = e;
+  }
+  return smooth(0.04, 0.40, sqrt(f2) - sqrt(f1)) * (0.55 + 0.45 * id);
+}
+
+const GLSL = /* glsl */`
+uvec3 kh(ivec3 c){
+  uvec3 v = uvec3(c + ivec3(4096));
+  v = v * 1664525u + 1013904223u;
+  v.x += v.y * v.z; v.y += v.z * v.x; v.z += v.x * v.y;
+  v ^= v >> 16u;
+  v.x += v.y * v.z; v.y += v.z * v.x; v.z += v.x * v.y;
+  return v;
+}
+float kc(ivec3 c){ return float(kh(c).x & 65535u) / 65535.0; }
+float kn(vec3 p){
+  ivec3 i = ivec3(floor(p)); vec3 f = fract(p); f = f * f * (3.0 - 2.0 * f);
+  return mix(
+    mix(mix(kc(i), kc(i + ivec3(1,0,0)), f.x), mix(kc(i + ivec3(0,1,0)), kc(i + ivec3(1,1,0)), f.x), f.y),
+    mix(mix(kc(i + ivec3(0,0,1)), kc(i + ivec3(1,0,1)), f.x), mix(kc(i + ivec3(0,1,1)), kc(i + ivec3(1,1,1)), f.x), f.y), f.z);
+}
+// x: 0 on the thin wall between cells, up to 1 at the bottom of a cell. y: a number for each cell.
+vec2 kpore(vec3 p){
+  p /= ${CELL.toFixed(4)};
+  ivec3 b = ivec3(floor(p)); vec3 f = p - vec3(b);
+  float f1 = 9.0, f2 = 9.0, id = 0.0;
+  for (int x = -1; x <= 1; x++) for (int y = -1; y <= 1; y++) for (int z = -1; z <= 1; z++) {
+    ivec3 o = ivec3(x, y, z);
+    uvec3 h = kh(b + o);
+    vec3 r = vec3(o) + vec3(h & 65535u) / 65535.0 - f;
+    float e = dot(r, r);
+    if (e < f1) { f2 = f1; f1 = e; id = float((h.x >> 16u) & 255u) / 255.0; } else if (e < f2) { f2 = e; }
+  }
+  return vec2(smoothstep(0.04, 0.40, sqrt(f2) - sqrt(f1)) * (0.55 + 0.45 * id), id);
+}
+`;
+
+// ───────────────────────── Renderer ─────────────────────────
+const canvas = document.getElementById('film');
+const renderer = new THREE.WebGLRenderer({ canvas, antialias: false, preserveDrawingBuffer: true, powerPreference: 'high-performance' });
+renderer.setPixelRatio(1);
+renderer.setSize(W, H, false);
+renderer.toneMapping = THREE.NoToneMapping;
+renderer.shadowMap.enabled = true;
+renderer.shadowMap.type = THREE.PCFShadowMap;
+renderer.shadowMap.autoUpdate = false;       // nothing but the camera moves
+
+const scene = new THREE.Scene();
+scene.background = new THREE.Color(0.30, 0.25, 0.20);
+const camera = new THREE.PerspectiveCamera(FOV, W / H, 0.01, 4000);
+
+// Soft light and reflections: a room with a tall window on the left.
+{
+  const room = new THREE.Scene();
+  const panel = (r, g, b, w, h, x, y, z) => {
+    const m = new THREE.Mesh(new THREE.PlaneGeometry(w, h), new THREE.MeshBasicMaterial({ color: new THREE.Color(r, g, b), side: THREE.DoubleSide }));
+    m.position.set(x, y, z); m.lookAt(0, 0, 0); room.add(m);
+  };
+  room.add(new THREE.Mesh(new THREE.BoxGeometry(24, 16, 24), new THREE.MeshBasicMaterial({ color: new THREE.Color(0.34, 0.29, 0.24), side: THREE.BackSide })));
+  panel(9.0, 8.3, 7.2, 5, 8, -9, 3.5, 2);
+  panel(6.0, 5.6, 5.0, 3, 8, -8, 3, -5);
+  panel(2.6, 2.4, 2.1, 9, 5, 1, 7, 2);
+  panel(1.5, 1.15, 0.8, 4, 6, 10, 2, 4);
+  const pm = new THREE.PMREMGenerator(renderer);
+  scene.environment = pm.fromScene(room, 0.02, 0.1, 100).texture;
+  scene.environmentIntensity = 0.75;
+}
+
+const sun = new THREE.DirectionalLight(new THREE.Color(1.0, 0.87, 0.70), 3.6);
+sun.target.position.set(0, 60, 40);
+sun.position.set(-0.62, 0.62, 0.48).multiplyScalar(700).add(sun.target.position);
+sun.castShadow = true;
+sun.shadow.mapSize.set(4096, 4096);
+Object.assign(sun.shadow.camera, { left: -300, right: 300, top: 300, bottom: -300, near: 50, far: 1500 });
+sun.shadow.bias = -0.0001;
+sun.shadow.normalBias = 0.25;
+sun.shadow.radius = 2.5;
+scene.add(sun, sun.target);
+
+// ───────────────────────── The coffee bean ─────────────────────────
+// One unbroken skin: it starts at the bottom of the crease, climbs the crease
+// walls, rolls over the lips, crosses the flat face and closes behind.
+const DEEP = 2.6, R0 = 0.075, BOWL = 0.06, LIP = 0.35;
+function profile(part, q) {   // half width, half length, height, S-bend, in-crease, depth (0 deep, 1 at the lip)
+  if (part === 0) { const a = q * PI / 2; return [R0 * sin(a), R0 * sin(a), -DEEP + BOWL * (1 - cos(a)), 1, 1, 0]; }
+  if (part === 1) {
+    const s = pow(q, 1.7);
+    return [R0 + 0.205 * pow(s, 0.8), R0 + 4.135 * pow(s, 2.3), -DEEP + BOWL + (DEEP - BOWL - LIP) * s, 1, 1, s];
+  }
+  if (part === 2) {
+    const a = q * PI / 2, o = LIP * (1 - cos(a));
+    return [0.28 + o, 4.21 + o, -LIP + LIP * sin(a), 1, 1 - smooth(0, 0.65, q), 1];
+  }
+  const a = q * PI / 2;
+  if (part === 3) {
+    const f = pow(max(sin(a), 0), 0.8);
+    return [mix(0.63, 3.8, f), mix(4.56, 5.5, f), -1.5 * (1 - pow(max(cos(a), 0), 0.8)), 1 - f, 0, 1];
+  }
+  return [3.8 * cos(a), 5.5 * cos(a), -1.5 - 3.1 * sin(a), 0, 0, 1];
+}
+function beanPoint(part, q, u, out) {
+  const p = profile(part, q), y = p[1] * sin(u);
+  return out.set(p[0] * cos(u) + 0.3 * sin(1.05 * y) * p[3], y, p[2]);
+}
+const _a = new THREE.Vector3(), _b = new THREE.Vector3(), _c = new THREE.Vector3(), _e = new THREE.Vector3();
+let beanSign = 1;
+function beanNormal(part, q, u, out) {
+  q = clamp(q, 0.002, 0.998);
+  beanPoint(part, q + 0.001, u, _a).sub(beanPoint(part, q - 0.001, u, _b));
+  beanPoint(part, q, u + 0.002, _c).sub(beanPoint(part, q, u - 0.002, _e));
+  return out.crossVectors(_c, _a).normalize().multiplyScalar(beanSign);
+}
+{ const n = new THREE.Vector3(); beanNormal(4, 0.02, 0, n); if (n.x < 0) beanSign = -1; }
+
+function beanGeometry(around, rows) {
+  const total = rows.reduce((a, b) => a + b, 0) + 1;
+  const pos = new Float32Array(total * around * 3), nor = new Float32Array(total * around * 3), at = new Float32Array(total * around * 2);
+  const p = new THREE.Vector3(), n = new THREE.Vector3();
+  let i = 0;
+  const ring = (part, q) => {
+    const f = profile(part, q);
+    for (let j = 0; j < around; j++, i++) {
+      const u = j / around * PI * 2;
+      beanPoint(part, q, u, p); beanNormal(part, q, u, n);
+      pos.set([p.x, p.y, p.z], i * 3); nor.set([n.x, n.y, n.z], i * 3); at.set([f[4], f[5]], i * 2);
+    }
+  };
+  rows.forEach((count, part) => { for (let r = 0; r < count; r++) ring(part, r / count); });
+  ring(4, 1);
+  const idx = new Uint32Array((total - 1) * around * 6);
+  let k = 0;
+  for (let r = 0; r < total - 1; r++) for (let j = 0; j < around; j++) {
+    const a = r * around + j, b = r * around + (j + 1) % around, c = a + around, d = b + around;
+    idx[k++] = a; idx[k++] = b; idx[k++] = c; idx[k++] = b; idx[k++] = d; idx[k++] = c;
+  }
+  const g = new THREE.BufferGeometry();
+  g.setAttribute('position', new THREE.BufferAttribute(pos, 3));
+  g.setAttribute('normal', new THREE.BufferAttribute(nor, 3));
+  g.setAttribute('aT', new THREE.BufferAttribute(at, 2));
+  g.setIndex(new THREE.BufferAttribute(idx, 1));
+  return g;
+}
+
+const U = { uD: { value: 1 }, uInner: { value: 1 }, uLp: { value: new THREE.Vector3() } };
+const PX = (2 * Math.tan(FOV * PI / 360) / H).toFixed(7);   // size of a pixel at distance 1
+
+function beanMaterial(hero) {
+  const m = new THREE.MeshPhysicalMaterial({ color: 0xffffff, roughness: 1, metalness: 0, clearcoat: 0.32, clearcoatRoughness: 0.34, side: THREE.DoubleSide });
+  if (hero) m.defines.HERO = '';
+  m.onBeforeCompile = sh => {
+    Object.assign(sh.uniforms, U);
+    const share = `
+      varying vec3 vP; varying vec3 vNo; varying vec2 vT; varying vec3 vSeed; varying float vWy; varying mat3 vNM;
+      ${GLSL}`;
+    sh.vertexShader = sh.vertexShader
+      .replace('#include <common>', `#include <common>
+        attribute vec2 aT; ${share}`)
+      .replace('#include <begin_vertex>', `#include <begin_vertex>
+        vP = position; vNo = normal; vT = aT; vSeed = vec3(0.0); vNM = normalMatrix;
+        #ifdef USE_INSTANCING
+          vSeed = floor(instanceMatrix[3].xyz * 7.3); vNM = normalMatrix * mat3(instanceMatrix);
+        #endif
+        #ifdef HERO
+          float kf = aT.x * (1.0 - smoothstep(0.45, 0.85, aT.y));
+          if (kf > 0.0) transformed -= normal * ${PIT.toFixed(4)} * kf * kpore(position).x;
+        #endif`)
+      .replace('#include <project_vertex>', `#include <project_vertex>
+        vec4 kw = vec4(transformed, 1.0);
+        #ifdef USE_INSTANCING
+          kw = instanceMatrix * kw;
+        #endif
+        vWy = (modelMatrix * kw).y;`);
+    sh.fragmentShader = sh.fragmentShader
+      .replace('#include <common>', `#include <common>
+        uniform float uD; uniform float uInner; uniform vec3 uLp; ${share}
+        float kskin(vec3 p, float mid, float fine){
+          return 0.050 * kn(p * vec3(1.6, 0.9, 1.6)) + 0.012 * mid * kn(p * 6.0) + 0.0022 * fine * kn(p * 34.0);
+        }`)
+      .replace('#include <color_fragment>', `
+        float kpx = length(vViewPosition) * ${PX};
+        vec3 kp = vP + vSeed;
+        float kt = clamp(vT.x, 0.0, 1.0);
+        float kvis = 1.0 - smoothstep(0.2, 0.75, kpx / ${CELL.toFixed(4)});
+        vec2 kPore = vec2(0.4, 0.5);
+        #ifdef HERO
+          if (kt > 0.001 && kvis > 0.0) kPore = mix(kPore, kpore(vP), kvis);
+        #endif
+        vec3 kRoast = mix(vec3(0.115, 0.046, 0.018), vec3(0.058, 0.021, 0.009), kn(kp * vec3(0.9, 0.5, 0.9)));
+        vec3 kChaff = vec3(0.36, 0.215, 0.11) * (0.65 + 0.6 * kn(kp * vec3(22.0, 3.0, 9.0)));
+        diffuseColor.rgb = mix(kRoast, kChaff, kt * 0.85);
+        #include <color_fragment>`)
+      .replace('#include <roughnessmap_fragment>', `
+        float roughnessFactor = mix(0.40 + 0.18 * kn(kp * 2.3 + 11.0), 0.85, kt);`)
+      .replace('#include <normal_fragment_maps>', `
+        vec3 kN = normalize(vNo), kG = vec3(0.0);
+        {
+          float mid = 1.0 - smoothstep(0.06, 0.20, kpx), fine = 1.0 - smoothstep(0.008, 0.035, kpx), e = 0.006;
+          float h0 = kskin(kp, mid, fine);
+          vec3 g = vec3(kskin(kp + vec3(e,0,0), mid, fine), kskin(kp + vec3(0,e,0), mid, fine), kskin(kp + vec3(0,0,e), mid, fine)) - h0;
+          kG -= g / e * (1.0 - 0.7 * kt) * (1.0 - smoothstep(0.3, 0.9, kpx));
+        }
+        #ifdef HERO
+          if (kt > 0.001 && kvis > 0.0) {
+            float e = max(0.0007, kpx * 1.2), h0 = kpore(vP).x;
+            vec3 g = vec3(kpore(vP + vec3(e,0,0)).x, kpore(vP + vec3(0,e,0)).x, kpore(vP + vec3(0,0,e)).x) - h0;
+            kG += g / e * ${PIT.toFixed(4)} * kvis * kt;
+            float f = 0.0012;
+            float r0 = kn(vP * 190.0);
+            vec3 r = vec3(kn((vP + vec3(f,0,0)) * 190.0), kn((vP + vec3(0,f,0)) * 190.0), kn((vP + vec3(0,0,f)) * 190.0)) - r0;
+            kG -= r / f * 0.0011 * kt * (1.0 - smoothstep(0.0008, 0.003, kpx));
+          }
+        #endif
+        normal = normalize(vNM * normalize(kN + kG - kN * dot(kN, kG)));`)
+      .replace('#include <clearcoat_normal_fragment_maps>', `
+        #ifdef USE_CLEARCOAT
+          clearcoatNormal = normalize(mix(normalize(vNM * kN), normal, 0.6));
+        #endif`)
+      .replace('#include <opaque_fragment>', `
+        float kOcc = mix(1.0, 0.05 + 0.55 * pow(clamp(vT.y, 0.0, 1.0), 2.5), kt);
+        #ifndef HERO
+          kOcc *= mix(0.40, 1.0, smoothstep(0.0, 5.0, vWy));
+        #endif
+        outgoingLight *= kOcc;
+        #ifdef HERO
+          float kI = uInner * kt;
+          if (kI > 0.001) {
+            // Light inside the bean: a small lamp that travels with the camera,
+            // and warm light leaking through the thin cell walls.
+            vec3 kV = normalize(vViewPosition), kL = uLp + vViewPosition;
+            float ld = length(kL) / uD; kL = normalize(kL);
+            float att = min(1.0 / (0.25 + 2.0 * ld * ld), 1.5);
+            float dif = max(dot(normal, kL) * 0.8 + 0.2, 0.0);
+            float spe = pow(max(dot(normal, normalize(kL + kV)), 0.0), 48.0) * 0.55;
+            float rim = pow(1.0 - clamp(dot(normal, kV), 0.0, 1.0), 3.0);
+            float h = kPore.x, core = exp(-vT.y * 7.0);
+            vec3 alb = mix(vec3(0.66, 0.27, 0.07), vec3(0.17, 0.045, 0.012), smoothstep(0.0, 0.9, h));
+            vec3 glow = vec3(1.0, 0.36, 0.07) * (pow(1.0 - h, 4.0) * 0.10 + smoothstep(0.70, 0.95, kPore.y) * h * 0.8) * (0.35 + 1.4 * core);
+            vec3 c = alb * dif * att * 1.5 + vec3(1.0, 0.82, 0.60) * spe * att + vec3(1.0, 0.40, 0.10) * rim * 0.12 + glow;
+            outgoingLight += c * kI * smoothstep(0.04, 0.45, length(vViewPosition) / uD);
+          }
+        #endif
+        #include <opaque_fragment>`);
+  };
+  return m;
+}
+
+// Where the hero bean sits: leaning back on the pile, its crease facing us.
+const HERO_EL = 48 * PI / 180, HERO_AZ = 8 * PI / 180, HERO_SPIN = 40 * PI / 180;
+const heroN = new THREE.Vector3(sin(HERO_AZ) * cos(HERO_EL), sin(HERO_EL), cos(HERO_AZ) * cos(HERO_EL));
+const lowBean = beanGeometry(56, [2, 10, 6, 14, 12]);
+const lowPos = lowBean.attributes.position;
+const lowest = matrix => {   // how far a bean reaches down, so it can rest on the counter
+  let y = Infinity; const e = matrix.elements;
+  for (let i = 0; i < lowPos.count; i++) y = min(y, e[1] * lowPos.getX(i) + e[5] * lowPos.getY(i) + e[9] * lowPos.getZ(i));
+  return y;
+};
+function orient(n, spin) {   // the bean's face points along n, turned by spin
+  const ref = abs(n.y) > 0.98 ? new THREE.Vector3(0, 0, -1) : new THREE.Vector3(0, 1, 0);
+  const r = new THREE.Vector3().crossVectors(ref, n).normalize(), up = new THREE.Vector3().crossVectors(n, r);
+  const y = r.multiplyScalar(cos(spin)).add(up.multiplyScalar(sin(spin)));
+  return new THREE.Matrix4().makeBasis(new THREE.Vector3().crossVectors(y, n), y, n);
+}
+
+const hero = new THREE.Mesh(beanGeometry(720, [40, 640, 60, 170, 110]), beanMaterial(true));
+hero.castShadow = true;
+const heroM = orient(heroN, HERO_SPIN);
+heroM.setPosition(-10, 0.05 - lowest(heroM), 100);
+hero.matrixAutoUpdate = false;
+hero.matrix.copy(heroM);
+hero.matrixWorldNeedsUpdate = true;
+scene.add(hero);
+const START = new THREE.Vector3(0, 0, -DEEP).applyMatrix4(heroM);   // the point the whole film pulls away from
+
+// Drops of oil on the cell walls.
+const drops = new THREE.InstancedMesh(new THREE.SphereGeometry(1, 28, 20),
+  new THREE.MeshPhysicalMaterial({ color: new THREE.Color(0.50, 0.17, 0.025), roughness: 0.07, clearcoat: 1, clearcoatRoughness: 0.03, emissive: new THREE.Color(0.30, 0.10, 0.012) }), 460);
+{
+  const p = new THREE.Vector3(), n = new THREE.Vector3(), m = new THREE.Matrix4();
+  for (let i = 0; i < drops.count; i++) {
+    const onCap = i < 46, part = onCap ? 0 : 1, q = onCap ? sqrt(rnd()) : span(0, 0.72), u = span(0, PI * 2);
+    beanPoint(part, q, u, p); beanNormal(part, q, u, n);
+    const s = profile(part, q)[5], fade = 1 - smooth(0.45, 0.85, s);
+    const r = mix(0.0022, 0.0075, pow(rnd(), 2.2)) * (1 + 1.2 * s);
+    p.addScaledVector(n, r * 0.4 - PIT * fade * pore(p.x, p.y, p.z));
+    m.makeScale(r, r, r).setPosition(p);
+    drops.setMatrixAt(i, m);
+  }
+  hero.add(drops);
+}
+
+// ───────────────────────── The bag ─────────────────────────
+const BAG_YAW = -0.28, BAG_H = 235;
+const bag = new THREE.Group();
+bag.rotation.y = BAG_YAW;
+scene.add(bag);
+
+function bagArt(finish) {   // finish=false paints colour, finish=true paints roughness (green) and metal (blue)
+  const c = document.createElement('canvas'); c.width = 4096; c.height = 2048;
+  const g = c.getContext('2d');
+  const FOIL = finish ? 'rgb(0,80,215)' : '#c98a5a', PAPER = finish ? 'rgb(0,205,0)' : '#eadfc9', BASE = finish ? 'rgb(0,150,0)' : '#1f3a30', DARK = finish ? 'rgb(0,120,0)' : '#10211b';
+  g.fillStyle = BASE; g.fillRect(0, 0, 4096, 2048);
+  g.setTransform(1024 / 130, 0, 0, -2048 / BAG_H, 2048, 2048);   // now in mm, from the bottom middle of the front
+  g.fillStyle = FOIL; g.fillRect(-300, 27, 600, 2.4); g.fillRect(-300, 23.6, 600, 0.9);
+  const box = (x, y, w, h, r) => { g.beginPath(); g.roundRect(x, y, w, h, r); };
+  g.fillStyle = PAPER; box(-41, 46, 82, 112, 4); g.fill();
+  g.strokeStyle = FOIL; g.lineWidth = 0.9; box(-37.5, 49.5, 75, 105, 2.5); g.stroke();
+  // Rings opening out from a bean: the zoom, as a mark.
+  g.save(); g.translate(0, 104);
+  for (let i = 0; i < 5; i++) { g.lineWidth = 1.5 - i * 0.24; g.beginPath(); g.arc(0, 0, 17 + i * 4, 0, PI * 2); g.stroke(); }
+  g.rotate(-0.5);
+  g.fillStyle = FOIL; g.beginPath(); g.ellipse(0, 0, 7.6, 11.4, 0, 0, PI * 2); g.fill();
+  g.strokeStyle = PAPER; g.lineWidth = 1.5; g.lineCap = 'round';
+  g.beginPath(); g.moveTo(0.6, -11.4); g.bezierCurveTo(5, -4, -5, 4, -0.6, 11.4); g.stroke();
+  g.restore();
+  // One-way valve.
+  g.fillStyle = DARK; g.beginPath(); g.arc(0, 176, 7, 0, PI * 2); g.fill();
+  g.strokeStyle = finish ? 'rgb(0,110,0)' : '#2f5546'; g.lineWidth = 0.8; g.beginPath(); g.arc(0, 176, 6, 0, PI * 2); g.stroke();
+  g.fillStyle = finish ? 'rgb(0,200,0)' : '#07100d';
+  for (let i = 0; i < 5; i++) { g.beginPath(); g.arc(2.6 * cos(i * 1.2566), 176 + 2.6 * sin(i * 1.2566), 0.6, 0, PI * 2); g.fill(); }
+  const t = new THREE.CanvasTexture(c);
+  t.colorSpace = finish ? THREE.NoColorSpace : THREE.SRGBColorSpace;
+  t.anisotropy = 8;
+  return t;
+}
+{
+  const NU = 640, NV = 440, pos = [], uv = [], idx = [];
+  for (let i = 0; i <= NV; i++) {
+    const h = i / NV, y = h * BAG_H, taper = smooth(0.50, 0.875, h);
+    let hd = mix(36.5 * (1 + 0.06 * sin(PI * clamp(h / 0.7))), 1.3, taper);
+    let hw = 65 * (1 + 0.015 * sin(PI * h));
+    const foot = 1 - 0.035 * (1 - smooth(0, 0.03, h));
+    hd *= foot; hw *= foot;
+    if (i === NV) hd = 0.12;                       // closes the top edge
+    const gusset = 33 * smooth(0.42, 0.875, h);    // the sides fold in toward the top
+    const soft = smooth(0, 0.06, h) * (1 - smooth(0.86, 0.90, h));
+    for (let j = 0; j <= NU; j++) {
+      const t = (j / NU * 4 + 2.5) % 4, side = floor(t), f = t - side;
+      const a = [-1 + 2 * f, 1, 1 - 2 * f, -1][side], b = [1, 1 - 2 * f, -1, -1 + 2 * f][side];
+      const k = pow(pow(abs(a), 9) + pow(abs(b), 9), -1 / 9);
+      let x = a * k * hw, z = b * k * hd;
+      const flank = smooth(0.90, 1, abs(a)) * (1 - abs(b)), front = 1 - pow(abs(a), 4);
+      x -= Math.sign(a) * gusset * flank;
+      const sx = x * 0.036, sz = z * 0.036, sy = y * 0.030;
+      const fold = 1 - abs(2 * noise(x * 0.075 + 9, y * 0.028, z * 0.05 + 4) - 1);
+      let push = (noise(sx + 3, sy, sz + 7) - 0.5) * 4.2 + (noise(x * 0.12, y * 0.12, z * 0.12 + 20) - 0.5) * 0.9;
+      push += (fold - 0.5) * 3.2 * smooth(0.42, 0.66, h) * (1 - smooth(0.80, 0.90, h));
+      push += 4.5 * sin(PI * clamp(h / 0.82)) * front;
+      push *= soft * (1 - pow(min(abs(a), abs(b)), 8));       // the panels meet cleanly at the corners
+      x += (noise(x * 0.02 + 40, y * 0.035, 0.5) - 0.5) * 2.4 * soft;   // the edges aren't ruler-straight
+      if (abs(b) > abs(a)) z += Math.sign(b) * push * (1 - 0.55 * taper); else x += Math.sign(a) * push * 0.5 * (1 - abs(b));
+      if (h > 0.885 && h < 0.995) z += 0.22 * sin(y * 2.4) * Math.sign(b || 1);   // pressed heat seal
+      pos.push(x, y, z); uv.push(j / NU, h);
+    }
+  }
+  for (let i = 0; i < NV; i++) for (let j = 0; j < NU; j++) {
+    const a = i * (NU + 1) + j, b = a + 1, c = a + NU + 1, d = c + 1;
+    idx.push(a, b, d, a, d, c);
+  }
+  const g = new THREE.BufferGeometry();
+  g.setAttribute('position', new THREE.Float32BufferAttribute(pos, 3));
+  g.setAttribute('uv', new THREE.Float32BufferAttribute(uv, 2));
+  g.setIndex(idx); g.computeVertexNormals();
+  const finish = bagArt(true);
+  const body = new THREE.Mesh(g, new THREE.MeshStandardMaterial({ map: bagArt(false), roughnessMap: finish, metalnessMap: finish, roughness: 1, metalness: 1, side: THREE.DoubleSide }));
+  body.castShadow = body.receiveShadow = true;
+  bag.add(body);
+  const tie = new THREE.Mesh(new THREE.BoxGeometry(137, 7.5, 5), new THREE.MeshStandardMaterial({ color: 0xc98a5a, roughness: 0.36, metalness: 0.8 }));
+  tie.position.y = 217; tie.castShadow = tie.receiveShadow = true;
+  bag.add(tie);
+}
+
+// ───────────────────────── The other beans ─────────────────────────
+const beans = [];   // { m: matrix, x, z, spin }
+{
+  const radius = (o, ang) => { const c = cos(ang - o.ang), s = sin(ang - o.ang); return 5.5 * 3.8 / sqrt((3.8 * c) ** 2 + (5.5 * s) ** 2); };
+  const inBag = (x, z, m) => {
+    const c = cos(BAG_YAW), s = sin(BAG_YAW);
+    return abs(x * c - z * s) < 66 + m && abs(x * s + z * c) < 43 + m;
+  };
+  const up = new THREE.Vector3(), flat = [];
+  const add = (x, z, tilt, faceUp, lift) => {
+    const dir = span(0, PI * 2), scale = span(0.90, 1.08);
+    up.set(sin(tilt) * cos(dir), cos(tilt) * (faceUp ? 1 : -1), sin(tilt) * sin(dir)).normalize();
+    const m = orient(up, span(0, PI * 2)).scale(new THREE.Vector3(scale, scale, scale));
+    m.setPosition(x, lift + 0.02 - lowest(m), z);
+    const e = m.elements;
+    return { m, x, z, ang: Math.atan2(e[6], e[4]) };
+  };
+  const heroFoot = { x: hero.matrix.elements[12], z: hero.matrix.elements[14] };
+  const clear = (o, list) => list.every(p => {
+    const dx = p.x - o.x, dz = p.z - o.z, D = hypot(dx, dz);
+    return D > 11 || D > (radius(o, Math.atan2(dz, dx)) + radius(p, Math.atan2(dz, dx))) * 0.97;
+  });
+  flat.push(add(heroFoot.x - 1.5, heroFoot.z - 7.6, 0.1, false, 0));       // the bean the hero leans on
+  flat.push(add(heroFoot.x + 9.6, heroFoot.z - 3.2, 0.2, true, 0));
+  for (let i = 0; i < 5200 && flat.length < 190; i++) {
+    const x = span(-190, 140), z = span(38, 200);
+    const near = exp(-(((x + 14) / 62) ** 2) - ((z - 84) / 32) ** 2);
+    if (rnd() > near + 0.012 || inBag(x, z, 5) || hypot(x - heroFoot.x, z - heroFoot.z) < 8.4) continue;
+    const o = add(x, z, span(0, 0.28), rnd() < 0.55, 0);
+    if (clear(o, flat)) flat.push(o);
+  }
+  const upper = [];
+  for (let i = 0; i < 900 && upper.length < 34; i++) {
+    const x = heroFoot.x + span(-52, 48), z = span(46, heroFoot.z - 9);
+    if (inBag(x, z, 5) || flat.filter(p => hypot(p.x - x, p.z - z) < 10.5).length < 3) continue;
+    const o = add(x, z, span(0.1, 0.5), rnd() < 0.6, 3.7);
+    if (clear(o, upper)) upper.push(o);
+  }
+  beans.push(...flat, ...upper);
+  const mesh = new THREE.InstancedMesh(lowBean, beanMaterial(false), beans.length), tint = new THREE.Color();
+  beans.forEach((o, i) => {
+    mesh.setMatrixAt(i, o.m);
+    const v = span(0.72, 1.32);
+    mesh.setColorAt(i, tint.setRGB(v, v * span(0.93, 1.0), v * span(0.88, 1.0)));
+  });
+  mesh.castShadow = mesh.receiveShadow = true;
+  scene.add(mesh);
+}
+
+// ───────────────────────── The kitchen ─────────────────────────
+const solid = (color, roughness = 0.6, metalness = 0) => new THREE.MeshStandardMaterial({ color, roughness, metalness });
+const put = (geo, mat, x, y, z, shadow = true) => {
+  const m = new THREE.Mesh(geo, mat); m.position.set(x, y, z);
+  m.castShadow = m.receiveShadow = shadow; scene.add(m); return m;
+};
+{
+  // Honed stone counter, with grain that holds up close.
+  const stone = solid(0xffffff, 0.34);
+  stone.onBeforeCompile = sh => {
+    sh.vertexShader = sh.vertexShader
+      .replace('#include <common>', '#include <common>\nvarying vec3 vW;')
+      .replace('#include <project_vertex>', '#include <project_vertex>\nvW = (modelMatrix * vec4(transformed, 1.0)).xyz;');
+    sh.fragmentShader = sh.fragmentShader
+      .replace('#include <common>', `#include <common>\nvarying vec3 vW;\n${GLSL}`)
+      .replace('#include <color_fragment>', `#include <color_fragment>
+        float kpx = length(vViewPosition) * ${PX};
+        vec3 kq = vec3(vW.x, 0.5, vW.z);
+        float cloud = kn(kq * 0.011) * 0.6 + kn(kq * 0.037 + 5.0) * 0.4;
+        float vein = 1.0 - smoothstep(0.0, 0.035, abs(kn(kq * 0.008 + 0.35 * kn(kq * 0.03) + 17.0) - 0.5));
+        float g1 = smoothstep(0.60, 0.82, kn(kq * 1.7 + 3.0)) * (1.0 - smoothstep(0.15, 0.6, kpx));
+        float g2 = (kn(kq * 6.0 + 31.0) - 0.5) * (1.0 - smoothstep(0.04, 0.15, kpx));
+        vec3 kcol = mix(vec3(0.50, 0.435, 0.36), vec3(0.63, 0.575, 0.50), cloud);
+        kcol = mix(kcol, vec3(0.40, 0.31, 0.225), vein * 0.28);
+        kcol = mix(kcol, vec3(0.33, 0.25, 0.18), g1 * 0.38);
+        diffuseColor.rgb = kcol * (1.0 + 0.22 * g2);`);
+  };
+  const top = put(new THREE.PlaneGeometry(3200, 1600), stone, 0, 0, 400, false);
+  top.rotation.x = -PI / 2; top.receiveShadow = true;
+
+  // Soft darkness where things touch the counter.
+  const S = 2048, X0 = -210, Z0 = -70, SPAN = 420, c = document.createElement('canvas'); c.width = c.height = S;
+  const g = c.getContext('2d'), k = S / SPAN;
+  const blob = (x, z, r, a) => {
+    const px = (x - X0) * k, py = (z - Z0) * k, G = g.createRadialGradient(px, py, 0, px, py, r * k);
+    G.addColorStop(0, `rgba(20,9,3,${a})`); G.addColorStop(0.45, `rgba(20,9,3,${a * 0.7})`); G.addColorStop(1, 'rgba(20,9,3,0)');
+    g.fillStyle = G; g.fillRect(px - r * k, py - r * k, 2 * r * k, 2 * r * k);
+  };
+  beans.forEach(o => blob(o.x, o.z, 7.6, 0.55));
+  blob(hero.matrix.elements[12], hero.matrix.elements[14], 8, 0.55);
+  blob(165, 8, 60, 0.5);
+  for (let i = 0; i <= 14; i++) for (const w of [-32, 0, 32]) {   // under the bag
+    const lx = mix(-60, 60, i / 14), cs = cos(BAG_YAW), sn = sin(BAG_YAW);
+    blob(lx * cs + w * sn, -lx * sn + w * cs, 22, 0.34);
+  }
+  const shade = new THREE.CanvasTexture(c); shade.colorSpace = THREE.SRGBColorSpace;
+  const contact = put(new THREE.PlaneGeometry(SPAN, SPAN), new THREE.MeshBasicMaterial({ map: shade, transparent: true, depthWrite: false }), X0 + SPAN / 2, 0.03, Z0 + SPAN / 2, false);
+  contact.rotation.x = -PI / 2;
+
+  // Tiled wall.
+  const t = document.createElement('canvas'); t.width = t.height = 512;
+  const q = t.getContext('2d');
+  q.fillStyle = '#a99b84'; q.fillRect(0, 0, 512, 512);
+  for (let r = 0; r < 4; r++) for (let i = -1; i < 3; i++) {
+    const v = ((r * 3 + ((i + 2) % 2) * 5) % 7) * 2.2, x = i * 256 + (r % 2) * 128;
+    q.fillStyle = `rgb(${206 + v},${194 + v},${172 + v})`;
+    q.fillRect(x + 3, r * 128 + 3, 250, 122);
+  }
+  const tiles = new THREE.CanvasTexture(t);
+  tiles.colorSpace = THREE.SRGBColorSpace; tiles.wrapS = tiles.wrapT = THREE.RepeatWrapping; tiles.repeat.set(3600 / 300, 1500 / 300); tiles.anisotropy = 8;
+  put(new THREE.PlaneGeometry(3600, 1500), new THREE.MeshStandardMaterial({ map: tiles, roughness: 0.32 }), 0, 750, -400, false);
+
+  // Window, with a garden out of focus.
+  const wc = document.createElement('canvas'); wc.width = 256; wc.height = 384;
+  const w = wc.getContext('2d'), sky = w.createLinearGradient(0, 0, 0, 384);
+  sky.addColorStop(0, '#fff6e6'); sky.addColorStop(0.55, '#ffeccb'); sky.addColorStop(1, '#cfcf9c');
+  w.fillStyle = sky; w.fillRect(0, 0, 256, 384);
+  for (let i = 0; i < 60; i++) {
+    w.fillStyle = `rgba(${floor(span(110, 175))},${floor(span(135, 180))},${floor(span(70, 105))},0.28)`;
+    w.beginPath(); w.arc(span(0, 256), 384 - pow(rnd(), 1.5) * 190, span(10, 36), 0, PI * 2); w.fill();
+  }
+  const view = new THREE.CanvasTexture(wc); view.colorSpace = THREE.SRGBColorSpace;
+  put(new THREE.PlaneGeometry(440, 700), new THREE.MeshBasicMaterial({ map: view, color: new THREE.Color(2.5, 2.35, 2.1) }), -500, 440, -398, false);
+  const paint = solid(0xe9e0d0, 0.5);
+  for (const x of [-724, -500, -276]) put(new THREE.BoxGeometry(x === -500 ? 14 : 26, 730, 24), paint, x, 440, -390, false);
+  put(new THREE.BoxGeometry(440, 12, 20), paint, -500, 330, -390, false);
+  put(new THREE.BoxGeometry(510, 22, 70), paint, -500, 80, -368, false);
+
+  // Shelf and what's on it.
+  const wood = solid(0x8a5a34, 0.55), cream = solid(0xe6dac4, 0.4), clay = solid(0xb0623c, 0.65), sage = solid(0x6f7f66, 0.5);
+  put(new THREE.BoxGeometry(660, 22, 150), wood, 310, 322, -325, false);
+  put(new THREE.CylinderGeometry(42, 36, 90, 40), cream, 90, 378, -325, false);
+  put(new THREE.CylinderGeometry(34, 34, 130, 40), sage, 200, 398, -325, false);
+  put(new THREE.CylinderGeometry(48, 30, 64, 40), clay, 320, 365, -325, false);
+  put(new THREE.CylinderGeometry(48, 30, 64, 40), cream, 450, 365, -325, false);
+
+  // Crock of wooden spoons.
+  put(new THREE.CylinderGeometry(46, 42, 122, 48), clay, 296, 61, -255, false);
+  [[-0.22, 0.1], [0.05, -0.12], [0.26, 0.06]].forEach(([rz, rx], i) => {
+    const s = put(new THREE.CylinderGeometry(4.5, 4.5, 210, 16), wood, 296 - rz * 100, 150, -255 + rx * 100, false);
+    s.rotation.set(rx, 0, rz);
+    const b = put(new THREE.SphereGeometry(18, 24, 16), wood, 296 - rz * 208, 255 + i * 4, -255 + rx * 200, false);
+    b.scale.set(1, 1.5, 0.35); b.rotation.z = rz;
+  });
+
+  // Herb in a pot by the window.
+  put(new THREE.CylinderGeometry(44, 34, 78, 48), cream, -212, 39, -265, false);
+  const leaf = new THREE.SphereGeometry(1, 14, 10), greens = [solid(0x4d6a35, 0.6), solid(0x6a8743, 0.6), solid(0x35502c, 0.6)];
+  for (let i = 0; i < 74; i++) {
+    const a = span(0, PI * 2), r = pow(rnd(), 0.6) * 66, y = 92 + rnd() * 92 * (1 - (r / 92) ** 2);
+    const l = put(leaf, greens[i % 3], -212 + r * cos(a), y, -265 + r * sin(a), false);
+    l.scale.set(span(10, 17), span(3, 5), span(7, 11)); l.rotation.set(span(-0.8, 0.8), a, span(-0.7, 0.7));
+  }
+
+  // A cup of the coffee.
+  const glaze = new THREE.MeshPhysicalMaterial({ color: 0xeee4d2, roughness: 0.32, clearcoat: 0.5, clearcoatRoughness: 0.15, side: THREE.DoubleSide });
+  const lathe = pts => new THREE.LatheGeometry(new THREE.SplineCurve(pts.map(p => new THREE.Vector2(p[0], p[1]))).getPoints(90), 96);
+  put(lathe([[0.01, 4], [24, 4], [27, 6], [35, 20], [40, 42], [41.5, 62], [40.4, 63.4], [39, 62], [37.4, 42], [32, 21], [22, 10], [0.01, 9]]), glaze, 165, 3, 8);
+  put(lathe([[0.01, 1], [30, 1], [44, 3], [66, 9.5], [68, 11], [66, 11.4], [44, 6], [28, 4.4], [0.01, 4.4]]), glaze, 165, 0, 8);
+  const brew = put(new THREE.CircleGeometry(39, 64), solid(0x1c0a04, 0.08), 165, 56, 8, false); brew.rotation.x = -PI / 2;
+  const ear = put(new THREE.TorusGeometry(15, 4, 20, 48), glaze, 209, 39, 14); ear.scale.y = 1.15; ear.rotation.y = -0.14;
+}
+
+// ───────────────────────── Lens: focus, bloom, grade ─────────────────────────
+const frame = new THREE.WebGLRenderTarget(W, H, { type: THREE.HalfFloatType, samples: 4, generateMipmaps: true, minFilter: THREE.LinearMipmapLinearFilter, magFilter: THREE.LinearFilter });
+frame.depthTexture = new THREE.DepthTexture(W, H, THREE.UnsignedIntType);
+const lens = new THREE.ShaderMaterial({
+  depthTest: false, depthWrite: false,
+  uniforms: { tC: { value: frame.texture }, tD: { value: frame.depthTexture }, uNear: { value: 1 }, uFar: { value: 1 }, uFocus: { value: 1 }, uK: { value: 10 }, uFrame: { value: 0 } },
+  vertexShader: 'varying vec2 vUv; void main(){ vUv = uv; gl_Position = vec4(position.xy, 0.0, 1.0); }',
+  fragmentShader: /* glsl */`
+    varying vec2 vUv;
+    uniform sampler2D tC; uniform highp sampler2D tD;
+    uniform float uNear, uFar, uFocus, uK; uniform int uFrame;
+    ${GLSL}
+    const vec2 PIXEL = vec2(1.0 / ${W}.0, 1.0 / ${H}.0);
+    const float WIDEST = 18.0;
+    float zAt(vec2 p){ return uNear * uFar / (uFar - textureLod(tD, p, 0.0).x * (uFar - uNear)); }
+    float blurAt(float z){ return min(uK * abs(1.0 - uFocus / z), WIDEST); }
+    vec3 tap(vec2 p, float lod){ return min(textureLod(tC, p, lod).rgb, vec3(12.0)); }
+    vec3 focus(){
+      float z = zAt(vUv), size = blurAt(z);
+      vec3 sum = tap(vUv, 0.0); float n = 1.0, r = 1.7;
+      for (int i = 0; i < 130; i++) {
+        if (r >= WIDEST) break;
+        float a = float(i) * 2.39996323;
+        vec2 p = vUv + vec2(cos(a), sin(a)) * PIXEL * r;
+        float sz = zAt(p), s = blurAt(sz);
+        if (sz > z) s = min(s, size * 2.0);
+        sum += mix(sum / n, tap(p, min(s * 0.09, 1.3)), smoothstep(r - 0.5, r + 0.5, s));
+        n += 1.0; r += 1.7 / r;
+      }
+      return sum / n;
+    }
+    vec3 bloom(){
+      vec3 b = vec3(0.0);
+      for (int l = 3; l <= 6; l++) {
+        vec2 o = PIXEL * exp2(float(l));
+        for (int x = -1; x <= 1; x++) for (int y = -1; y <= 1; y++) {
+          float w = (x == 0 ? 0.5 : 0.25) * (y == 0 ? 0.5 : 0.25);
+          vec3 c = tap(vUv + vec2(float(x), float(y)) * o, float(l));
+          b += w * c * smoothstep(0.5, 2.2, max(c.r, max(c.g, c.b)));
+        }
+      }
+      return b * 0.25;
+    }
+    void main(){
+      vec3 c = focus() + bloom() * 0.16;
+      vec2 v = (vUv - 0.5) * vec2(1.25, 1.0);
+      c *= 1.0 - 0.42 * smoothstep(0.30, 0.86, length(v));
+      c *= 0.88;
+      c = clamp(c * (2.51 * c + 0.03) / (c * (2.43 * c + 0.59) + 0.14), 0.0, 1.0);
+      c = mix(12.92 * c, 1.055 * pow(max(c, vec3(1e-5)), vec3(1.0 / 2.4)) - 0.055, step(0.0031308, c));
+      float grain = kc(ivec3(ivec2(gl_FragCoord.xy), uFrame)) - 0.5;
+      gl_FragColor = vec4(c + grain * 0.013, 1.0);
+    }`,
+});
+const screen = new THREE.Scene(), flatCam = new THREE.OrthographicCamera(-1, 1, 1, -1, 0, 1);
+{ const quad = new THREE.Mesh(new THREE.PlaneGeometry(2, 2), lens); quad.frustumCulled = false; screen.add(quad); }
+
+// ───────────────────────── One frame ─────────────────────────
+const BAG_LOOK = new THREE.Vector3(6, 108, 0), BAG_FOCUS = new THREE.Vector3(-8, 100, 42);
+const target = new THREE.Vector3(), dir = new THREE.Vector3(), fwd = new THREE.Vector3(), v = new THREE.Vector3();
+
+function draw(time) {
+  const t = clamp(time, 0, SECONDS), ld = logDist(t), d = exp(ld);
+
+  // Straight out of the crease first, then the view sinks to counter height.
+  const turn = smooth(log(8), log(600), ld);
+  const el = mix(HERO_EL, 11 * PI / 180, turn), az = mix(HERO_AZ, (-5 + 0.9 * (t - 10)) * PI / 180, turn);
+  dir.set(sin(az) * cos(el), sin(el), cos(az) * cos(el));
+  target.lerpVectors(START, BAG_LOOK, pow(min(d / 775, 1), 1.6));
+  camera.position.copy(target).addScaledVector(dir, d);
+  camera.up.set(0, 1, 0);
+  camera.lookAt(target);
+  camera.rotateZ(1.25 * (1 - smoother(-1.2, 9.8, t)));   // a slow turn that unwinds as we leave
+  camera.near = d * 0.03;
+  camera.far = d < 2 ? 60 : 4000;
+  camera.updateProjectionMatrix();
+  camera.updateMatrixWorld();
+
+  // Light inside the bean fades as daylight takes over.
+  U.uD.value = d;
+  U.uInner.value = 1 - smooth(log(2.2), log(11), ld);
+  const off = min(0.3 * d, 0.045 + 0.05 * d);
+  U.uLp.value.set(-0.75 * off, 0.6 * off, -0.35 * d);
+  drops.visible = d < 14;      // by then they are smaller than a pixel
+
+  // Focus: the cells, then the bean's face, then the bag.
+  camera.getWorldDirection(fwd);
+  const onBean = d - DEEP * smooth(log(1.6), log(5), ld);
+  const onBag = v.copy(BAG_FOCUS).sub(camera.position).dot(fwd);
+  const L = lens.uniforms;
+  L.uFocus.value = mix(onBean, max(onBag, onBean * 0.5), smooth(log(70), log(480), ld));
+  L.uK.value = aperture(ld);
+  L.uNear.value = camera.near;
+  L.uFar.value = camera.far;
+  L.uFrame.value = Math.round(t * 30);
+
+  renderer.setRenderTarget(frame);
+  renderer.render(scene, camera);
+  renderer.setRenderTarget(null);
+  renderer.render(screen, flatCam);
+}
+
+renderer.shadowMap.needsUpdate = true;
+let playing = true;
+window.seek = seconds => { playing = false; draw(seconds); };
+
+draw(0);
+let began = null;
+requestAnimationFrame(function loop(now) {
+  if (!playing) return;
+  if (began === null) began = now;
+  draw(((now - began) / 1000) % SECONDS);
+  requestAnimationFrame(loop);
+});
+</script>
+</body>
+</html>

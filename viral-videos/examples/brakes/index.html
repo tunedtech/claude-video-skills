@@ -1,0 +1,633 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Brakes</title>
+<style>
+  html, body { margin: 0; height: 100%; background: #07080a; overflow: hidden; }
+  canvas { display: block; width: 100vw; height: 100vh; object-fit: contain; }
+</style>
+</head>
+<body>
+<canvas id="film" width="1920" height="1080"></canvas>
+<script type="module">
+import * as THREE from '../../three.module.js';
+
+/* One take, 12 s. Units are millimetres. The axle is the z axis, +z is the
+   outside of the car, y is up. Every frame depends only on the time.
+
+   Sizes: 19 in wheel with a 255/40 tire (686 across, 255 wide), 370 x 32 vented
+   disc, 58 piston, 11 mm of friction material on 5 mm steel plates.
+   The caliper is the sliding kind: one piston pushes the inner pad, and the
+   reaction drags the whole body the other way, which brings in the outer pad.
+   Only the pad clearance is exaggerated (5 mm; really a fraction of one).
+
+   0.0  - 1.2   close on the spinning alloy
+   1.15 - 2.7   wheel and tire turn to glass, from the hub outward
+   3.0  - 4.0   hose and caliper turn to glass
+   3.95 - 4.75  pressure runs down the hose
+   4.7  - 5.45  piston, inner pad, then caliper body and outer pad
+   5.4  - 8.8   the wheel slows, the disc warms
+   9.0  - 9.55  the pads let go
+   10.4 - 12    the whole wheel                                              */
+
+const W = 1920, H = 1080, SECONDS = 12, FOV = 26;
+const TAU = Math.PI * 2, DEG = Math.PI / 180;
+const GAP = 5, PHI = 15 * DEG;                       // pad clearance; where the caliper sits round the disc
+const BITE = 5.4, STOP = 8.8, SPEED = 11;            // rad/s before braking
+const clamp = (x, a = 0, b = 1) => Math.min(b, Math.max(a, x));
+const lerp = (a, b, k) => a + (b - a) * k;
+const sstep = (a, b, x) => { const k = clamp((x - a) / (b - a)); return k * k * (3 - 2 * k); };
+const fract = x => x - Math.floor(x);
+
+/* ───────────── renderer ───────────── */
+const canvas = document.getElementById('film');
+const renderer = new THREE.WebGLRenderer({ canvas, antialias: false, preserveDrawingBuffer: true, powerPreference: 'high-performance' });
+renderer.setPixelRatio(1);
+renderer.setSize(W, H, false);
+renderer.toneMapping = THREE.NoToneMapping;          // done in the last pass
+renderer.setClearColor(0x000000, 0);
+renderer.shadowMap.enabled = true;
+renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+renderer.autoClear = false;
+const scene = new THREE.Scene();
+const camera = new THREE.PerspectiveCamera(FOV, W / H, 20, 20000);
+
+/* ───────────── computed texture: fine lines that run along u ───────────── */
+function hash(x, y, s) {
+  let h = Math.imul(x, 374761393) ^ Math.imul(y, 668265263) ^ Math.imul(s, 1274126177);
+  h = Math.imul(h ^ (h >>> 13), 1103515245);
+  h = Math.imul(h ^ (h >>> 15), 2246822519);
+  return ((h ^ (h >>> 16)) >>> 0) / 4294967296;
+}
+function noise(u, v, nx, ny, s) {                    // tiles
+  const x = u * nx, y = v * ny, xi = Math.floor(x), yi = Math.floor(y);
+  let fx = x - xi, fy = y - yi;
+  fx = fx * fx * (3 - 2 * fx); fy = fy * fy * (3 - 2 * fy);
+  const x0 = xi % nx, x1 = (xi + 1) % nx, y0 = yi % ny, y1 = (yi + 1) % ny;
+  return lerp(lerp(hash(x0, y0, s), hash(x1, y0, s), fx), lerp(hash(x0, y1, s), hash(x1, y1, s), fx), fy);
+}
+const brushTex = (() => {
+  const w = 256, h = 512, data = new Uint8Array(w * h * 4);
+  for (let y = 0, o = 0; y < h; y++) for (let x = 0; x < w; x++, o += 4) {
+    const u = (x + 0.5) / w, v = (y + 0.5) / h;
+    const n = 0.5 * noise(u, v, 4, 256, 1) + 0.3 * noise(u, v, 3, 110, 2) + 0.2 * noise(u, v, 7, 37, 3);
+    data[o] = data[o + 1] = data[o + 2] = 140 + 115 * n; data[o + 3] = 255;
+  }
+  const t = new THREE.DataTexture(data, w, h, THREE.RGBAFormat, THREE.UnsignedByteType);
+  t.wrapS = t.wrapT = THREE.RepeatWrapping;
+  t.magFilter = THREE.LinearFilter; t.minFilter = THREE.LinearMipmapLinearFilter;
+  t.generateMipmaps = true; t.anisotropy = 8; t.needsUpdate = true;
+  return t;
+})();
+
+/* ───────────── studio: cool and dark, so the heat has something to play against ───────────── */
+{
+  const s = new THREE.Scene();
+  s.background = new THREE.Color(0.045, 0.052, 0.064);
+  const softbox = (x, y, z, w, h, r, g, b, k) => {
+    const m = new THREE.Mesh(new THREE.PlaneGeometry(w, h), new THREE.MeshBasicMaterial({ color: new THREE.Color(r * k, g * k, b * k), side: THREE.DoubleSide }));
+    m.position.set(x, y, z); m.lookAt(0, 0, 0); s.add(m);
+  };
+  softbox(0.01, 9, 3, 11, 4, 0.94, 0.97, 1, 4);      // overhead
+  softbox(-7, 1.5, 6, 2.4, 9, 1, 0.98, 0.95, 5);     // tall strip, front left
+  softbox(7.5, 2, 5, 1.8, 8, 0.82, 0.91, 1, 4.5);    // tall strip, front right
+  softbox(1, 3.4, 10, 13, 3.6, 0.92, 0.96, 1, 1.1);  // broad front, dim
+  softbox(-8, 2, -6, 1.6, 8, 0.70, 0.85, 1, 5);      // edges, from behind
+  softbox(8, 3, -6, 1.6, 8, 0.80, 0.90, 1, 5);
+  softbox(0, -7, 6, 9, 2, 0.80, 0.88, 1, 0.9);       // low fill
+  scene.environment = new THREE.PMREMGenerator(renderer).fromScene(s, 0.012, 0.1, 100).texture;
+}
+const key = new THREE.DirectionalLight(new THREE.Color(1, 0.97, 0.93), 2.2);
+key.castShadow = true;
+key.shadow.mapSize.set(2048, 2048);
+Object.assign(key.shadow.camera, { left: -400, right: 400, bottom: -400, top: 400, near: 200, far: 3200 });
+key.shadow.bias = -0.0004; key.shadow.normalBias = 0.7;
+const rim = new THREE.DirectionalLight(new THREE.Color(0.62, 0.80, 1), 1.4);
+rim.position.set(700, 500, -900);
+const ember = new THREE.PointLight(new THREE.Color(1, 0.33, 0.09), 0, 700, 2);   // the disc's glow on its neighbours
+ember.position.set(118, 32, 44);
+scene.add(key, key.target, rim, ember);
+{
+  const g = new THREE.SphereGeometry(9000, 48, 64), p = g.attributes.position, c = new Float32Array(p.count * 3);
+  for (let i = 0; i < p.count; i++) {
+    const y = p.getY(i) / 9000, k = Math.exp(-(((y + 0.02) / 0.30) ** 2));
+    c[i * 3] = 0.008 + 0.040 * k; c[i * 3 + 1] = 0.010 + 0.052 * k; c[i * 3 + 2] = 0.014 + 0.072 * k;
+  }
+  g.setAttribute('color', new THREE.BufferAttribute(c, 3));
+  scene.add(new THREE.Mesh(g, new THREE.MeshBasicMaterial({ vertexColors: true, side: THREE.BackSide })));
+}
+
+/* ───────────── geometry ───────────── */
+function finish(pos, nor, idx, uv) {                 // turn every triangle to agree with its normals
+  for (let i = 0; i < idx.length; i += 3) {
+    const a = idx[i] * 3, b = idx[i + 1] * 3, c = idx[i + 2] * 3;
+    const ux = pos[b] - pos[a], uy = pos[b + 1] - pos[a + 1], uz = pos[b + 2] - pos[a + 2];
+    const vx = pos[c] - pos[a], vy = pos[c + 1] - pos[a + 1], vz = pos[c + 2] - pos[a + 2];
+    const s = (uy * vz - uz * vy) * (nor[a] + nor[b] + nor[c]) + (uz * vx - ux * vz) * (nor[a + 1] + nor[b + 1] + nor[c + 1]) + (ux * vy - uy * vx) * (nor[a + 2] + nor[b + 2] + nor[c + 2]);
+    if (s < 0) { const q = idx[i + 1]; idx[i + 1] = idx[i + 2]; idx[i + 2] = q; }
+  }
+  const g = new THREE.BufferGeometry();
+  g.setAttribute('position', new THREE.Float32BufferAttribute(pos, 3));
+  g.setAttribute('normal', new THREE.Float32BufferAttribute(nor, 3));
+  if (uv) g.setAttribute('uv', new THREE.Float32BufferAttribute(uv, 2));
+  g.setIndex(idx);
+  return g;
+}
+// [r, z, fillet] corners, going toward +z round the outside -> rows of [r, z, normal r, normal z]
+function profile(pts) {
+  const nrm = (a, b) => { const r = b[0] - a[0], z = b[1] - a[1], l = Math.hypot(r, z) || 1; return [z / l, -r / l]; };
+  const out = [], n = pts.length;
+  pts.forEach((p, i) => {
+    if (i === 0) { out.push([p[0], p[1], ...nrm(p, pts[1])]); return; }
+    if (i === n - 1) { out.push([p[0], p[1], ...nrm(pts[n - 2], p)]); return; }
+    const a = pts[i - 1], b = pts[i + 1], n0 = nrm(a, p), n1 = nrm(p, b);
+    if (!p[2]) { out.push([p[0], p[1], ...n0], [p[0], p[1], ...n1]); return; }
+    const la = Math.hypot(a[0] - p[0], a[1] - p[1]), lb = Math.hypot(b[0] - p[0], b[1] - p[1]);
+    const ka = Math.min(p[2] / la, 0.48), kb = Math.min(p[2] / lb, 0.48);
+    const A = [lerp(p[0], a[0], ka), lerp(p[1], a[1], ka)], B = [lerp(p[0], b[0], kb), lerp(p[1], b[1], kb)];
+    for (let s = 0; s <= 6; s++) {
+      const t = s / 6, u = 1 - t, nr = lerp(n0[0], n1[0], t), nz = lerp(n0[1], n1[1], t), l = Math.hypot(nr, nz) || 1;
+      out.push([u * u * A[0] + 2 * u * t * p[0] + t * t * B[0], u * u * A[1] + 2 * u * t * p[1] + t * t * B[1], nr / l, nz / l]);
+    }
+  });
+  return out;
+}
+function lathe(pts, n = 96) {                        // turned round the z axis; uv = angle, length along the profile
+  const rows = profile(pts), pos = [], nor = [], uv = [], idx = [];
+  let len = 0;
+  rows.forEach(([r, z, nr, nz], k) => {
+    if (k) len += Math.hypot(r - rows[k - 1][0], z - rows[k - 1][1]);
+    for (let i = 0; i <= n; i++) {
+      const a = (i % n) / n * TAU, c = Math.cos(a), s = Math.sin(a);
+      pos.push(c * r, s * r, z); nor.push(c * nr, s * nr, nz); uv.push(i / n, len / 100);
+    }
+  });
+  for (let k = 0; k < rows.length - 1; k++) for (let i = 0; i < n; i++) {
+    const a = k * (n + 1) + i, b = a + n + 1;
+    idx.push(a, a + 1, b, a + 1, b + 1, b);
+  }
+  return finish(pos, nor, idx, uv);
+}
+const rod = (r, z0, z1, e = 0.6, n = 40) => lathe([[0, z0], [r, z0, e], [r, z1, e], [0, z1]], n);
+
+// A piece of a ring with rounded corners, seen down the axle.
+function sector(r0, r1, d0, d1, c = 3) {
+  const a0 = d0 * DEG, a1 = d1 * DEG, i1 = Math.asin(c / (r1 - c)), i0 = Math.asin(c / (r0 + c)), out = [];
+  const arc = (r, from, to, flip) => { const n = Math.max(2, Math.ceil(Math.abs(to - from) / (1.5 * DEG)));
+    for (let i = 1; i < n; i++) { const a = lerp(from, to, i / n), x = Math.cos(a), y = Math.sin(a); out.push({ x: r * x, y: r * y, nx: flip * x, ny: flip * y }); } };
+  const corner = (r, a, from, to) => { for (let i = 0; i <= 5; i++) { const q = lerp(from, to, i / 5), x = Math.cos(q), y = Math.sin(q); out.push({ x: r * Math.cos(a) + c * x, y: r * Math.sin(a) + c * y, nx: x, ny: y }); } };
+  const Q = Math.PI / 2;
+  arc(r1, a0 + i1, a1 - i1, 1);
+  corner(r1 - c, a1 - i1, a1 - i1, a1 + Q);
+  corner(r0 + c, a1 - i0, a1 + Q, a1 - i0 + 2 * Q);
+  arc(r0, a1 - i0, a0 + i0, -1);
+  corner(r0 + c, a0 + i0, a0 + i0 + 2 * Q, a0 + 3 * Q);
+  corner(r1 - c, a0 + i1, a0 - Q, a0 + i1);
+  return out;
+}
+// Any outline pushed along z, with rounded edges.
+function prism(loop, z0, z1, e = 1.2) {
+  const pos = [], nor = [], idx = [], rows = [], S = 4, M = loop.length;
+  for (let i = 0; i <= S; i++) { const a = i / S * Math.PI / 2; rows.push([-e + e * Math.sin(a), z0 + e - e * Math.cos(a), Math.sin(a), -Math.cos(a)]); }
+  for (let i = 0; i <= S; i++) { const a = i / S * Math.PI / 2; rows.push([-e + e * Math.cos(a), z1 - e + e * Math.sin(a), Math.cos(a), Math.sin(a)]); }
+  for (const [off, z, nr, nz] of rows) for (const q of loop) { pos.push(q.x + q.nx * off, q.y + q.ny * off, z); nor.push(q.nx * nr, q.ny * nr, nz); }
+  for (let k = 0; k < rows.length - 1; k++) for (let i = 0; i < M; i++) {
+    const j = (i + 1) % M, a = k * M + i, b = k * M + j;
+    idx.push(a, b, a + M, b, b + M, a + M);
+  }
+  for (const [z, s] of [[z0, -1], [z1, 1]]) {
+    const flat = loop.map(q => new THREE.Vector2(q.x - q.nx * e, q.y - q.ny * e)), tris = THREE.ShapeUtils.triangulateShape(flat, []), o = pos.length / 3;
+    for (const p of flat) { pos.push(p.x, p.y, z); nor.push(0, 0, s); }
+    for (const [a, b, c] of tris) idx.push(o + a, o + b, o + c);
+  }
+  return finish(pos, nor, idx);
+}
+const tube = (pts, r, seg = 100, sides = 20) => new THREE.TubeGeometry(new THREE.CatmullRomCurve3(pts.map(p => new THREE.Vector3(...p))), seg, r, sides, false);
+
+// One alloy spoke, lofted from the hub to the rim. The front is cut bright, the sides are painted.
+function spoke(side) {
+  const ROWS = 40, J = 5, pos = [], col = [], idx = [];
+  const corners = (w, D) => [[-0.80 * w, 0, 1.3], [0.80 * w, 0, 1.3], [w, -4, 2.4], [0.72 * w, -D, 5], [-0.72 * w, -D, 5], [-w, -4, 2.4]];
+  let M = 0;
+  for (let k = 0; k <= ROWS; k++) {
+    const s = k / ROWS, r = lerp(45, 241, s), a = side * lerp(10.5, 14.5, sstep(0, 1, s)) * DEG;
+    const w = 11.2 - 2.4 * Math.sin(s * Math.PI) + 3.6 * s ** 6, front = 70 + 39 * s ** 1.8, D = lerp(30, 24, s);
+    const c = corners(w, D), ca = Math.cos(a), sa = Math.sin(a);
+    M = 0;
+    c.forEach((p, i) => {
+      const A = c[(i + 5) % 6], B = c[(i + 1) % 6];
+      const ka = Math.min(p[2] / Math.hypot(A[0] - p[0], A[1] - p[1]), 0.48), kb = Math.min(p[2] / Math.hypot(B[0] - p[0], B[1] - p[1]), 0.48);
+      for (let j = 0; j <= J; j++, M++) {
+        const t = j / J, u = 1 - t;
+        const x = u * u * lerp(p[0], A[0], ka) + 2 * u * t * p[0] + t * t * lerp(p[0], B[0], kb);
+        const y = u * u * lerp(p[1], A[1], ka) + 2 * u * t * p[1] + t * t * lerp(p[1], B[1], kb);
+        pos.push(r * ca - x * sa, r * sa + x * ca, front + y);
+        const bright = (i === 0 && j >= 3) || (i === 1 && j <= 2);
+        if (bright) col.push(0.74, 0.76, 0.79); else col.push(0.060, 0.065, 0.074);
+      }
+    });
+  }
+  for (let k = 0; k < ROWS; k++) for (let i = 0; i < M; i++) {
+    const j = (i + 1) % M, a = k * M + i, a1 = k * M + j;
+    idx.push(a, a + M, a1, a1, a + M, a1 + M);
+  }
+  const g = new THREE.BufferGeometry();
+  g.setAttribute('position', new THREE.Float32BufferAttribute(pos, 3));
+  g.setAttribute('color', new THREE.Float32BufferAttribute(col, 3));
+  g.setIndex(idx); g.computeVertexNormals();
+  return g;
+}
+
+/* ───────────── materials ───────────── */
+// Things turn to glass behind a moving front: the solid copy is cut away on one
+// side of it, the glass copy on the other. The wheel's front grows out from the
+// axle; the caliper's runs along the axle, from the hose outward.
+const U = {
+  wheel: { value: -40 }, cal: { value: -320 }, heat: { value: 0 }, spin: { value: 1 },
+  tilt: { value: 0 }, pulse: { value: -0.2 }, flow: { value: 0 }, level: { value: 1 }, slide: { value: 0 }
+};
+const AWAY = { wheel: 'length(vWp.xy)', cal: 'vWp.z' };
+function patch(m, { wave = null, cut = null, vert = '', frag = {} }) {
+  m.onBeforeCompile = s => {
+    Object.assign(s.uniforms, { uFront: U[wave || 'wheel'], uHeat: U.heat, uSpin: U.spin, uTilt: U.tilt, uPulse: U.pulse, uFlow: U.flow, uLevel: U.level, uSlide: U.slide });
+    s.vertexShader = 'varying vec3 vWp;\nvarying vec2 vTube;\nuniform float uSlide;\n' + s.vertexShader.replace('#include <begin_vertex>', `#include <begin_vertex>
+      vTube = uv;
+      ${vert}
+      vec4 wp4 = vec4( transformed, 1.0 );
+      #ifdef USE_INSTANCING
+        wp4 = instanceMatrix * wp4;
+      #endif
+      vWp = ( modelMatrix * wp4 ).xyz;`);
+    let f = s.fragmentShader;
+    if (cut) f = f.replace('#include <clipping_planes_fragment>', `#include <clipping_planes_fragment>
+      if ( ${AWAY[wave]} ${cut === 'solid' ? '<' : '>'} uFront ) discard;`);
+    for (const chunk in frag) f = f.replace(`#include <${chunk}>`, frag[chunk].includes(`#include <${chunk}>`) ? frag[chunk] : `#include <${chunk}>\n${frag[chunk]}`);
+    s.fragmentShader = 'varying vec3 vWp;\nvarying vec2 vTube;\nuniform float uFront, uHeat, uSpin, uTilt, uPulse, uFlow, uLevel;\n' + f;
+  };
+  const id = JSON.stringify([wave, cut, vert, frag]);
+  m.customProgramCacheKey = () => id;
+  return m;
+}
+const std = o => new THREE.MeshStandardMaterial(o);
+const solid = (wave, m, vert) => patch(m, { wave, cut: 'solid', vert });
+function glass(wave, color, opacity, edge, vert) {   // clear face on, bright at the edges and highlights
+  const m = std({ color, opacity, roughness: 0.07, transparent: true, depthWrite: false, side: THREE.DoubleSide, forceSinglePass: true });
+  return patch(m, { wave, cut: 'glass', vert, frag: { opaque_fragment: `
+    {
+      float facing = saturate( abs( dot( normal, normalize( vViewPosition ) ) ) );
+      float shine = max( totalSpecular.r, max( totalSpecular.g, totalSpecular.b ) );
+      float q = ( uFront - ${AWAY[wave]} ) / 4.0;
+      float line = exp( - q * q );
+      diffuseColor.a = clamp( diffuseColor.a + pow( 1.0 - facing, 3.0 ) * ${edge.toFixed(3)} + shine * 0.42 + line * 0.5, 0.0, 0.92 );
+      outgoingLight += vec3( 0.70, 0.86, 1.0 ) * line * 1.1;
+    }
+    #include <opaque_fragment>` } });
+}
+const shadowCut = wave => patch(new THREE.MeshDepthMaterial({ depthPacking: THREE.RGBADepthPacking }), { wave, cut: 'solid' });
+const SHADOW = { wheel: shadowCut('wheel'), cal: shadowCut('cal') };
+
+const cutFace = solid('wheel', std({ vertexColors: true, metalness: 0.92, roughness: 0.27 }));
+const graphite = solid('wheel', std({ color: '#454950', metalness: 0.88, roughness: 0.36 }));
+const machined = solid('wheel', std({ color: '#d9dce1', metalness: 1, roughness: 0.22, roughnessMap: brushTex }));
+const rubber = solid('wheel', std({ color: '#17181b', roughness: 0.72 }));
+const pocket = solid('wheel', new THREE.MeshStandardMaterial({ color: '#050506', roughness: 0.9 }));
+const wheelGlass = glass('wheel', '#dbe8f4', 0.030, 0.46);
+const tireGlass = glass('wheel', '#c4d6e6', 0.014, 0.34);
+const treadGlass = glass('wheel', '#d5e4f2', 0.085, 0.30);
+
+const paint = solid('cal', new THREE.MeshPhysicalMaterial({ color: '#b01018', roughness: 0.38, clearcoat: 1, clearcoatRoughness: 0.08 }));
+const redGlass = glass('cal', '#ff9a90', 0.050, 0.55);
+const follow = 'transformed.z -= uSlide * smoothstep( 0.60, 1.0, uv.x );';   // the end of the hose rides with the caliper
+const hoseRubber = solid('cal', std({ color: '#1b1c1f', roughness: 0.6 }), follow);
+const hoseGlass = glass('cal', '#dfe9f2', 0.045, 0.55, follow);
+
+const steel = std({ color: '#b9bdc3', metalness: 1, roughness: 0.28 });
+const chrome = std({ color: '#e6e9ed', metalness: 1, roughness: 0.12 });
+const iron = std({ color: '#4a4d52', metalness: 0.8, roughness: 0.5 });
+const hatMat = std({ color: '#3a3d43', metalness: 0.85, roughness: 0.42 });
+const plate = std({ color: '#26282c', metalness: 0.6, roughness: 0.45 });
+const lining = std({ color: '#57514a', roughness: 0.95 });
+const seal = std({ color: '#0d0d0e', roughness: 0.6 });
+const holeMat = new THREE.MeshBasicMaterial({ color: 0x060505, side: THREE.DoubleSide });
+
+// The heat sits in the swept band, runs in rings, and is strongest just after the pads.
+const HOT = `
+  {
+    float r = length( vWp.xy );
+    float band = 0.30 + 0.70 * smoothstep( 108.0, 130.0, r ) * ( 1.0 - 0.75 * smoothstep( 170.0, 187.0, r ) );
+    float rings = 0.84 + 0.16 * sin( r * 0.9 ) * sin( r * 0.37 + 1.0 );
+    float past = mod( ${PHI.toFixed(5)} - atan( vWp.y, vWp.x ), 6.2831853 );
+    float fresh = 1.0 + 0.55 * uSpin * exp( - past * 0.8 );
+    totalEmissiveRadiance += vec3( 1.0, 0.20, 0.030 ) * uHeat * band * rings * fresh;
+  }`;
+// A turned face is thousands of tiny grooves; leaning the normal along the radius,
+// a different amount in each render of the frame, gives the fan-shaped shine.
+const TURNED = `
+  {
+    vec3 rv = normalize( ( viewMatrix * vec4( normalize( vWp.xy ), 0.0, 0.0 ) ).xyz );
+    float groove = fract( sin( floor( length( vWp.xy ) * 1.6 ) * 12.9898 ) * 43758.5453 ) - 0.5;
+    normal = normalize( normal + rv * ( uTilt + 0.05 * groove ) );
+  }`;
+const discMat = patch(std({ color: '#a9adb3', metalness: 1, roughness: 0.34, roughnessMap: brushTex }), { frag: { normal_fragment_maps: TURNED, emissivemap_fragment: HOT } });
+const vaneMat = patch(std({ color: '#5a5c60', metalness: 0.8, roughness: 0.55 }), { frag: { emissivemap_fragment: HOT } });
+
+// Brake fluid. The line is always full; what travels is the push.
+const AMBER = 'vec3( 1.0, 0.50, 0.085 )';
+const lineFluid = patch(std({ color: '#d98a1c', roughness: 0.18 }), { vert: follow, frag: { emissivemap_fragment: `
+  {
+    float q = ( vTube.x - uPulse ) / 0.045;
+    float crest = exp( - q * q );
+    float behind = 1.0 - smoothstep( uPulse - 0.03, uPulse + 0.03, vTube.x );
+    float along = vTube.x * 34.0 - uFlow * 34.0;
+    float streak = pow( 0.5 + 0.5 * sin( along * 2.2 + 1.3 * sin( vTube.y * 12.566 ) ), 5.0 );
+    totalEmissiveRadiance += ${AMBER} * ( 0.16 + behind * uLevel * ( 0.40 + 0.75 * streak ) + 2.1 * crest );
+  }` } });
+const chamberFluid = std({ color: '#d98a1c', roughness: 0.15, emissive: new THREE.Color(1, 0.50, 0.085), emissiveIntensity: 0.16 });
+
+/* ───────────── putting it together ───────────── */
+const spin = new THREE.Group(), cal = new THREE.Group(), body = new THREE.Group(), inner = new THREE.Group();
+cal.rotation.z = PHI;                                // in here x runs out from the axle through the piston
+cal.add(body, inner); scene.add(spin, cal);
+const solids = { wheel: [], cal: [] }, glasses = { wheel: [], cal: [] };
+
+function add(parent, geo, mat, at = null, x = 0, y = 0, z = 0) {   // at: matrices, for many copies
+  let m;
+  if (at) { m = new THREE.InstancedMesh(geo, mat, at.length); at.forEach((M, i) => m.setMatrixAt(i, M)); m.frustumCulled = false; }
+  else m = new THREE.Mesh(geo, mat);
+  m.position.set(x, y, z); m.castShadow = m.receiveShadow = true;
+  parent.add(m); return m;
+}
+function duo(wave, parent, geo, solidMat, glassMat, order, at = null, x = 0, y = 0, z = 0) {
+  if (solidMat) { const s = add(parent, geo, solidMat, at, x, y, z); s.customDepthMaterial = SHADOW[wave]; solids[wave].push(s); }
+  if (glassMat) { const g = add(parent, geo, glassMat, at, x, y, z); g.castShadow = g.receiveShadow = false; g.renderOrder = order; glasses[wave].push(g); }
+}
+const around = (n, r, z, turn = 0, twist = 0) => Array.from({ length: n }, (_, i) =>
+  new THREE.Matrix4().makeRotationZ((i + turn) / n * TAU).multiply(new THREE.Matrix4().makeTranslation(r, 0, z)).multiply(new THREE.Matrix4().makeRotationZ(twist)));
+
+// Alloy wheel: rim, bright lip, five pairs of spokes, hub, cap, valve
+const onWheel = (geo, mat, at, x, y, z) => duo('wheel', spin, geo, mat, wheelGlass, 4, at, x, y, z);
+onWheel(lathe([[234, -121], [258, -121, 3], [258, -113, 3], [243, -110, 4], [240, -75, 5], [226, -55, 8], [226, -20, 8], [239, 10, 8], [242, 100, 4], [258, 106, 3], [258, 117, 3.5], [247, 118, 2], [240, 112, 4], [232, 96, 6], [220, 60, 12], [219, -20, 14], [228, -70, 14], [234, -121]], 192), graphite);
+duo('wheel', spin, lathe([[252, 112], [258.7, 112, 1], [258.7, 118.8, 3], [246, 119.1, 1], [246, 113]], 192), machined, null, 0);
+for (const side of [-1, 1]) onWheel(spoke(side), cutFace, around(5, 0, 0));
+onWheel(lathe([[33, 35], [84, 35, 3], [86, 56, 6], [76, 71, 6], [38, 71, 2], [33, 68, 1], [33, 35]], 128), graphite);
+onWheel(lathe([[0, 64], [32, 64, 1], [32, 72, 2], [27, 73.6, 1], [25, 72.4, 1], [0, 74]], 96), machined);
+onWheel(rod(3.6, 92, 120, 1, 24), machined, [new THREE.Matrix4().makeRotationZ(36 * DEG).multiply(new THREE.Matrix4().makeTranslation(229, 0, 0))]);
+const LUGS = around(5, 56, 0, 0.5);
+onWheel(lathe([[16, 68], [16, 72.4, 0.9], [12.6, 72.4, 0.6], [12.2, 66]], 40), machined, LUGS);
+duo('wheel', spin, new THREE.CircleGeometry(12.6, 32).translate(0, 0, 71.3), pocket, null, 0, LUGS);
+add(spin, lathe([[0, 60], [9.2, 60], [9.2, 76.4, 1.8], [0, 77.4]], 6), steel, LUGS);
+add(spin, rod(6, 16, 62, 0.8, 24), steel, LUGS);
+
+// Tire, 255/40 R19
+{
+  const flip = l => l.slice().reverse().map(([r, z, f]) => [r, -z, f]);
+  const out = [[343.5, 16, 1], [335.3, 17, 1.5], [335.3, 25, 1.5], [343.3, 26, 1], [343, 57, 1], [334.6, 58, 1.5], [334.6, 66, 1.5], [342.6, 67, 1], [342, 92, 10], [336, 114, 12], [316, 127, 14], [290, 130, 14], [264, 121, 6], [258, 110.5, 3], [241, 109, 3], [241, 96, 1]];
+  const inn = [[252, 90, 6], [290, 118, 16], [318, 111, 14], [331, 86, 14]];
+  duo('wheel', spin, lathe([...flip(out), ...out, ...inn, ...flip(inn), [241, -96]], 192), rubber, tireGlass, 5);
+  const fins = around(120, 304, 128.6);
+  duo('wheel', spin, new THREE.BoxGeometry(17, 1.5, 1.8), rubber, treadGlass, 5, fins);
+  // cuts across the tread, so the glass tire still reads as a tire and shows it's turning
+  const cuts = [...around(64, 339.5, 86, 0, 0), ...around(64, 339.5, -86, 0.5, 0), ...around(64, 340.5, 41, 0.25, 0), ...around(64, 340.5, -41, 0.75, 0)];
+  duo('wheel', spin, new THREE.BoxGeometry(6, 2, 27), null, treadGlass, 5, cuts);
+}
+
+// Disc: two plates with cooling vanes between them, drilled, on a separate hat
+for (const z of [0, -22]) add(spin, lathe([[106, z - 10], [185, z - 10, 0.6], [185, z, 1.2], [106, z, 0.8], [106, z - 10]], 192), discMat);
+add(spin, new THREE.BoxGeometry(77, 3.6, 12.4), vaneMat, around(48, 146, -16, 0, 20 * DEG));
+{
+  const holes = [];
+  for (let g = 0; g < 14; g++) for (let i = 0; i < 4; i++) holes.push(...around(1, 122 + i * 17, 0, (g + i * 0.23 + (i % 2) * 0.10) / 14));
+  const lift = z => holes.map(M => new THREE.Matrix4().makeTranslation(0, 0, z).multiply(M));
+  for (const [z, s] of [[0, 1], [-32, -1]]) {
+    const ring = new THREE.RingGeometry(3.3, 4.5, 24), dot = new THREE.CircleGeometry(3.4, 20);
+    if (s < 0) { ring.rotateY(Math.PI); dot.rotateY(Math.PI); }
+    add(spin, dot, holeMat, lift(z + s * 0.14)).castShadow = false;
+    add(spin, ring, steel, lift(z + s * 0.10)).castShadow = false;
+  }
+}
+add(spin, lathe([[84, -20], [93, -20, 1], [93, 35, 6], [34, 35, 1], [34, 28, 1], [86, 28, 5], [84, -20]], 128), hatMat);
+add(spin, rod(7.4, -11.5, 2.4, 1, 28), steel, around(10, 99.6, 0));
+// Hub flange and driveshaft turn with it
+add(spin, lathe([[0, -60], [30, -60, 1], [30, 14, 4], [66, 14, 2], [66, 27.6, 1], [0, 27.6]], 72), steel);
+add(spin, lathe([[0, -480], [14, -480], [14, -134, 4], [34, -120, 8], [40, -78, 8], [30, -62, 3], [0, -62]], 56), iron);
+
+// What doesn't turn: bearing carrier and arms
+add(scene, lathe([[31, -58], [58, -58, 4], [62, -20, 6], [44, -4, 5], [31, -4], [31, -58]], 72), iron);
+add(scene, tube([[-6, 48, -44], [-10, 120, -96], [-16, 200, -152], [-20, 300, -192], [-24, 470, -206]], 13), iron);
+add(scene, tube([[2, -48, -44], [4, -125, -100], [4, -188, -152], [-30, -222, -250], [-90, -236, -420]], 12), iron);
+
+// Bracket: straddles the disc, holds the slide pins, never moves
+for (const s of [-1, 1]) {
+  const span = (r0, r1) => s > 0 ? sector(r0, r1, 26, 33) : sector(r0, r1, -33, -26);
+  add(cal, prism(span(100, 206), -52, -38), iron);
+  add(cal, prism(span(190, 206), -38.5, 6.5), iron);
+  add(cal, prism(span(122, 206), 6, 20), iron);
+  const a = s * 29.5 * DEG, c = Math.cos(a), n = Math.sin(a);
+  add(cal, tube([[c * 40, n * 40, -44], [c * 76, n * 76, -50], [c * 112, n * 112, -46]], 9, 30), iron);
+}
+add(cal, prism(sector(94, 106, -33, 33, 2.5), -52, -38), iron);
+
+// Caliper body: fingers outside, two bridges over the disc, the bore inside
+const onBody = (geo, mat = paint) => duo('cal', body, geo, mat, redGlass, 3);
+const BX = 148;                                      // the piston's distance from the axle
+onBody(prism(sector(168, 212, -24, 24, 5), 21, 40, 3));
+for (const [a, b] of [[7, 22], [-22, -7]]) onBody(prism(sector(125, 168.4, a, b, 5), 21, 38, 2.4));
+for (const [a, b] of [[9, 24], [-24, -9]]) onBody(prism(sector(191, 212, a, b, 3), -57, 21.2, 1));
+onBody(prism(sector(178.5, 212, -24, 24, 5), -78, -57, 3));
+for (const [a, b] of [[14, 33], [-33, -14]]) onBody(prism(sector(158, 182, a, b, 5), -75, -62, 2));
+onBody(lathe([[0, -122], [41, -122, 7], [41, -56, 2], [29.8, -56, 0.8], [29.8, -114, 2], [0, -114]], 96).translate(BX, 0, 0));
+add(body, lathe([[29.3, -73], [33, -73, 0.5], [33, -67, 0.5], [29.3, -67]], 96), seal, null, BX, 0, 0);     // square-cut seal
+for (const s of [-1, 1]) {                           // slide pins and their bolts
+  const a = s * 29.5 * DEG, x = 170 * Math.cos(a), y = 170 * Math.sin(a);
+  add(body, rod(4.6, -80, -40, 1, 28), chrome, null, x, y, 0);
+  add(body, rod(8.4, -84, -75.5, 1.2, 6), steel, null, x, y, 0);
+}
+// Hose fitting, passage and the fluid behind the piston
+const INX = 160, INY = 10;
+add(body, lathe([[4, -135], [10, -135, 1.2], [10, -122.4, 1.2], [4, -122.4]], 40), steel, null, INX, INY, 0);
+add(body, rod(7.6, -142, -134.6, 1.2, 6), steel, null, INX, INY, 0);
+add(body, rod(3.4, -123, -113.6, 0.3, 24), chamberFluid, null, INX, INY, 0).castShadow = false;
+const chamber = add(body, new THREE.CylinderGeometry(29.2, 29.2, 1, 72).rotateX(Math.PI / 2).translate(0, 0, 0.5), chamberFluid, null, BX, 0, -113.8);
+chamber.castShadow = false;
+
+// Piston and pads
+add(inner, lathe([[0, -103], [29, -103, 1.5], [29, -53, 1.5], [22, -53, 1], [22, -94, 3], [0, -94]], 96), chrome, null, BX, 0, 0);
+function pad(parent, z, out) {                       // z: friction face at rest; out: which way the steel is
+  const p = (loop, a, b, m, e) => add(parent, prism(loop, Math.min(z + out * a, z + out * b), Math.max(z + out * a, z + out * b), e), m);
+  p(sector(117, 181, 0.8, 20, 4), 0, 11.2, lining, 1.4);
+  p(sector(117, 181, -20, -0.8, 4), 0, 11.2, lining, 1.4);
+  p(sector(114, 184, -21.5, 21.5, 5), 11, 16, plate, 0.7);
+}
+pad(inner, -32 - GAP, -1);
+pad(body, GAP, 1);
+
+// Hose, from the car down to the fitting
+{
+  const path = [[36, 470, -252], [66, 340, -247], [118, 220, -230], [174, 142, -198], [187, 94, -160], [171, 66, -134], [154, 52, -128.5]];
+  duo('cal', scene, tube(path, 6, 200), hoseRubber, hoseGlass, 3);
+  const f = add(scene, tube(path, 3.7, 200, 14), lineFluid); f.castShadow = f.receiveShadow = false;
+}
+
+/* ───────────── choreography ───────────── */
+// Steady, then the brakes take hold, then a soft stop. REST puts a gap between spokes over the caliper.
+const REST = -21 * DEG, FADE = 1.15, T = STOP - BITE;
+function wheelAt(t) {
+  const x = clamp((t - BITE) / T), left = SPEED * T / (FADE + 1) * (1 - x) ** (FADE + 1) + SPEED * Math.max(0, BITE - t);
+  const s = t - STOP, rock = s > 0 ? 0.0065 * Math.exp(-s * 8) * Math.sin(s * 26) : 0;      // the car settles back
+  return { angle: REST + left + rock, speed: (1 - x) ** FADE };
+}
+const lastOf = (list, on) => { for (const m of list) m.visible = on; };
+function pose(t) {
+  const w = wheelAt(t);
+  spin.rotation.z = w.angle;
+  U.spin.value = w.speed;
+
+  U.wheel.value = lerp(-40, 385, sstep(1.15, 2.7, t));
+  U.cal.value = lerp(-320, 75, sstep(3.0, 4.0, t));
+  lastOf(solids.wheel, t < 2.72); lastOf(glasses.wheel, t > 1.12);
+  lastOf(solids.cal, t < 4.02); lastOf(glasses.cal, t > 2.97);
+
+  const push = sstep(4.70, 5.10, t) * (1 - sstep(9.02, 9.45, t));     // piston and inner pad
+  const pull = sstep(5.05, 5.45, t) * (1 - sstep(9.10, 9.55, t));     // caliper body and outer pad
+  inner.position.z = GAP * push;
+  body.position.z = -GAP * pull;
+  U.slide.value = GAP * pull;
+  chamber.scale.z = 10.8 + GAP * (push + pull);
+
+  const release = sstep(8.95, 9.45, t);
+  U.pulse.value = lerp(-0.2, 1.25, sstep(3.85, 4.85, t));
+  U.flow.value = 0.55 * sstep(3.95, 5.45, t) - 0.35 * release;
+  U.level.value = 1 - 0.85 * release;
+  chamberFluid.emissiveIntensity = 0.16 + 0.85 * sstep(4.60, 4.88, t) * (1 - 0.85 * release);
+
+  const heat = sstep(5.6, 8.3, t) * (1 - 0.55 * sstep(9.2, 12.4, t));
+  U.heat.value = 0.92 * heat;
+  ember.intensity = 5200 * heat;
+  scene.environmentRotation.y = 0.12 - 0.035 * t;
+}
+
+/* ───────────── camera ───────────── */
+// A curve through [time, value] keys that never overshoots, then softened over ±w seconds.
+function track(w, ...k) {
+  const n = k.length, d = [], m = [];
+  for (let i = 0; i < n - 1; i++) d.push((k[i + 1][1] - k[i][1]) / (k[i + 1][0] - k[i][0]));
+  for (let i = 0; i < n; i++) m.push(i === 0 ? d[0] : i === n - 1 ? d[n - 2] : d[i - 1] * d[i] > 0 ? 2 * d[i - 1] * d[i] / (d[i - 1] + d[i]) : 0);
+  const raw = t => {
+    if (t <= k[0][0]) return k[0][1] + m[0] * (t - k[0][0]);
+    if (t >= k[n - 1][0]) return k[n - 1][1] + m[n - 1] * (t - k[n - 1][0]);
+    let i = 0; while (t > k[i + 1][0]) i++;
+    const h = k[i + 1][0] - k[i][0], x = (t - k[i][0]) / h, x2 = x * x, x3 = x2 * x;
+    return (2 * x3 - 3 * x2 + 1) * k[i][1] + (x3 - 2 * x2 + x) * h * m[i] + (3 * x2 - 2 * x3) * k[i + 1][1] + (x3 - x2) * h * m[i + 1];
+  };
+  return t => { let s = 0, q = 0; for (let i = -4; i <= 4; i++) { const c = 1 + Math.cos(i / 5 * Math.PI); s += c * raw(t + i / 4 * w); q += c; } return s / q; };
+}
+const L = Math.log;
+const CAM = {
+  az:   track(0.3, [0, -28], [1.4, -8], [2.8, 24], [4.0, 54], [5.3, 66], [6.8, 57], [8.2, 51], [9.3, 48], [10.5, 24], [12, 17]),   // degrees round from the front
+  el:   track(0.3, [0, 6], [1.4, 10], [2.8, 12], [4.0, 14], [5.3, 15], [6.8, 13], [8.2, 11.5], [9.3, 11], [10.5, 9], [12, 7]),
+  dist: track(0.3, [0, L(500)], [1.4, L(640)], [2.8, L(880)], [4.0, L(700)], [5.3, L(570)], [6.8, L(690)], [8.2, L(800)], [9.3, L(830)], [10.5, L(1630)], [12, L(1690)]),
+  x:    track(0.3, [0, 70], [1.4, 58], [2.8, 32], [4.0, 138], [5.3, 158], [6.8, 136], [8.2, 116], [9.3, 112], [10.5, 0], [12, 0]),
+  y:    track(0.3, [0, 40], [1.4, 26], [2.8, 16], [4.0, 58], [5.3, 40], [6.8, 30], [8.2, 23], [9.3, 21], [10.5, 0], [12, 0]),
+  z:    track(0.3, [0, 78], [1.4, 60], [2.8, 18], [4.0, -48], [5.3, -36], [6.8, -20], [8.2, -10], [9.3, -8], [10.5, 0], [12, 0]),
+  lens: track(0.3, [0, 0.0055], [1.4, 0.004], [2.8, 0.0022], [5.3, 0.0045], [8.2, 0.0028], [10.5, 0.0014], [12, 0.0014])          // blur, as a share of the distance
+};
+const aim = new THREE.Vector3(), eye = new THREE.Vector3(), right = new THREE.Vector3(), up = new THREE.Vector3();
+
+/* ───────────── picture ───────────── */
+// Each frame is the average of N renders spread over the shutter, the lens and the light.
+const rt = (w, h, scenePass) => new THREE.WebGLRenderTarget(w, h, { type: THREE.HalfFloatType, minFilter: THREE.LinearFilter, magFilter: THREE.LinearFilter, depthBuffer: scenePass, samples: scenePass ? 4 : 0 });
+const BW = W / 4, BH = H / 4, one = rt(W, H, true), sum = rt(W, H, false), bA = rt(BW, BH, false), bB = rt(BW, BH, false), bC = rt(BW, BH, false);
+const flatScene = new THREE.Scene(), flatCam = new THREE.OrthographicCamera(-1, 1, 1, -1, 0, 1), quad = new THREE.Mesh(new THREE.PlaneGeometry(2, 2));
+quad.frustumCulled = false; flatScene.add(quad);
+const passMat = (uniforms, fragmentShader, extra = {}) => new THREE.ShaderMaterial({ uniforms, fragmentShader, depthTest: false, depthWrite: false,
+  vertexShader: 'varying vec2 vUv; void main(){ vUv = uv; gl_Position = vec4(position.xy, 0.0, 1.0); }', ...extra });
+function pass(material, target) { quad.material = material; renderer.setRenderTarget(target); renderer.render(flatScene, flatCam); }
+
+const addMat = passMat({ t: { value: one.texture }, w: { value: 1 } }, `
+  uniform sampler2D t; uniform float w; varying vec2 vUv;
+  void main(){ vec3 c = texture2D(t, vUv).rgb; if (!(c.r + c.g + c.b < 1.0e5)) c = vec3(0.0); gl_FragColor = vec4(clamp(c, 0.0, 14.0) * w, w); }`,
+  { transparent: true, blending: THREE.CustomBlending, blendEquation: THREE.AddEquation, blendSrc: THREE.OneFactor, blendDst: THREE.OneFactor });
+const brightMat = passMat({ t: { value: sum.texture } }, `
+  uniform sampler2D t; varying vec2 vUv;
+  void main(){
+    vec2 o = vec2(1.0 / ${W}.0, 1.0 / ${H}.0);
+    vec3 c = 0.25 * (texture2D(t, vUv + o).rgb + texture2D(t, vUv - o).rgb + texture2D(t, vUv + vec2(o.x, -o.y)).rgb + texture2D(t, vUv + vec2(-o.x, o.y)).rgb);
+    gl_FragColor = vec4(min(c * smoothstep(0.75, 2.2, max(c.r, max(c.g, c.b))), vec3(5.0)), 1.0);
+  }`);
+const blurMat = passMat({ t: { value: null }, dir: { value: new THREE.Vector2() } }, `
+  uniform sampler2D t; uniform vec2 dir; varying vec2 vUv;
+  void main(){ vec3 c = vec3(0.0); float q = 0.0;
+    for (int i = -8; i <= 8; i++) { float x = float(i), w = exp(-x * x / 24.0); c += texture2D(t, vUv + dir * x).rgb * w; q += w; }
+    gl_FragColor = vec4(c / q, 1.0); }`);
+const gradeMat = passMat({ t: { value: sum.texture }, b1: { value: bA.texture }, b2: { value: bC.texture }, seed: { value: 0 } }, `
+  uniform sampler2D t, b1, b2; uniform float seed; varying vec2 vUv;
+  float hash(vec2 p){ vec3 q = fract(vec3(p.xyx) * 0.1031); q += dot(q, q.yzx + 33.33); return fract((q.x + q.y) * q.z); }
+  void main(){
+    vec3 c = texture2D(t, vUv).rgb + 0.12 * texture2D(b1, vUv).rgb + 0.16 * texture2D(b2, vUv).rgb;
+    c *= 1.02 * mix(1.0, 0.55, smoothstep(0.30, 0.74, length((vUv - 0.5) * vec2(1.0, 0.75))));
+    c = clamp(c * (2.51 * c + 0.03) / (c * (2.43 * c + 0.59) + 0.14), 0.0, 1.0);
+    c = mix(c * 12.92, 1.055 * pow(max(c, vec3(0.0031308)), vec3(1.0 / 2.4)) - 0.055, step(vec3(0.0031308), c));
+    gl_FragColor = vec4(c + (hash(gl_FragCoord.xy + seed * vec2(17.13, 9.71)) - 0.5) * 0.014, 1.0);
+  }`);
+
+function draw(time, N) {
+  time = clamp(Number(time) || 0, 0, SECONDS);
+  renderer.setRenderTarget(sum); renderer.clear();
+  for (let i = 0; i < N; i++) {
+    const t = clamp(time + ((i + 0.5) / N - 0.5) / 60, 0, SECONDS);
+    const j1 = fract(0.5 + i * 0.7548777) - 0.5, j2 = fract(0.5 + i * 0.5698403) - 0.5, j3 = fract(0.5 + i * 0.6180340) - 0.5;
+    pose(t);
+    U.wheel.value += j1 * 16; U.cal.value += j1 * 12;       // softens the edge of the glass
+    U.tilt.value = j3 * 0.30;
+    key.position.set(-620 + j1 * 130, 900 + j2 * 130, 1250);
+
+    const az = CAM.az(t) * DEG, el = CAM.el(t) * DEG, d = Math.exp(CAM.dist(t));
+    aim.set(CAM.x(t), CAM.y(t), CAM.z(t));
+    eye.set(Math.sin(az) * Math.cos(el), Math.sin(el), Math.cos(az) * Math.cos(el)).multiplyScalar(d).add(aim);
+    camera.position.copy(eye); camera.up.set(0, 1, 0); camera.lookAt(aim);
+    // Shift the eye across the lens; shear the view so the plane in focus stays still.
+    right.set(1, 0, 0).applyQuaternion(camera.quaternion); up.set(0, 1, 0).applyQuaternion(camera.quaternion);
+    const r = CAM.lens(t) * d * Math.sqrt((fract(0.5 + i * 0.6180340) * N + 0.5) / (N + 0.5)) * (N > 1 ? 1 : 0), q = i * 2.39996323, ox = r * Math.cos(q), oy = r * Math.sin(q);
+    camera.position.addScaledVector(right, ox).addScaledVector(up, oy);
+    camera.updateProjectionMatrix();
+    const e = camera.projectionMatrix.elements;
+    e[8] -= e[0] * ox / d + j2 * 2 / W;
+    e[9] -= e[5] * oy / d + j1 * 2 / H;
+    camera.projectionMatrixInverse.copy(camera.projectionMatrix).invert();
+
+    renderer.setRenderTarget(one); renderer.clear(); renderer.render(scene, camera);
+    addMat.uniforms.w.value = 1 / N;
+    pass(addMat, sum);
+  }
+  const blur = (from, to, x, y) => { blurMat.uniforms.t.value = from.texture; blurMat.uniforms.dir.value.set(x / BW, y / BH); pass(blurMat, to); };
+  pass(brightMat, bA);
+  blur(bA, bB, 1, 0); blur(bB, bA, 0, 1);
+  blur(bA, bB, 3.5, 0); blur(bB, bC, 0, 3.5);
+  gradeMat.uniforms.seed.value = Math.round(time * 30);
+  pass(gradeMat, null);
+}
+
+/* ───────────── playback ───────────── */
+let recording = false;
+window.seek = seconds => { recording = true; draw(seconds, 20); renderer.getContext().finish(); };
+
+// Live, the number of renders per frame follows the speed of this computer.
+let samples = 3, began = 0, last = 0, avg = 17, hold = 0;
+for (const t of [2, 3.5, 6, 0]) draw(t, 1);          // get every shader ready before the clock starts
+requestAnimationFrame(function loop(now) {
+  if (recording) return;
+  if (!began) began = last = now;
+  const dt = now - last; last = now;
+  if (dt > 0 && dt < 250) avg += (dt - avg) * 0.1;
+  if (++hold > 30) {
+    if (avg > 23 && samples > 1) { samples--; hold = 0; }
+    else if (avg < 17.6 && samples < 8) { samples++; hold = 0; }
+  }
+  draw(((now - began) / 1000) % SECONDS, samples);
+  requestAnimationFrame(loop);
+});
+</script>
+</body>
+</html>
