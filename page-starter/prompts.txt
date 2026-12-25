@@ -1,0 +1,28 @@
+PAGE STARTER
+Copy one, swap in your own words, and paste it into Claude. Do them in order the first time, in one chat.
+In a new chat, start your message with: Read SKILL.md and page.md first.
+
+
+1. START THE PAGE
+Read SKILL.md in this folder first. I want to start a page about [car stuff for people who don't know anything about cars]. I can make about [4] videos a week. Set it up, then give me ten topics and score them.
+
+
+2. THREE FIRST LINES
+Take [the dashboard lights one]. Give me three different first lines, and what's on screen for each.
+
+
+3. THE SCRIPT AND THE FREEBIE
+Go with [the first one]. Write the script, and the DM people get when they comment.
+
+
+4. THE WEEK
+Plan my first week.
+
+
+5. WHAT WORKED
+Read SKILL.md and page.md first. Here's how my reels did. Tell me what to make more of, what to stop, and which one to fix.
+(Add screenshots of each reel's insights, or connect Motion Reel and Claude can read them.)
+
+
+ALREADY HAVE A PAGE?
+Read SKILL.md in this folder first. I already have a page about [plants]. Here are my last ten reels and their numbers. What should I make next?

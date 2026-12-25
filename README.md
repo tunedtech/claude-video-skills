@@ -1,6 +1,6 @@
 # Free video skills for Claude
 
-Six free kits for making videos with Claude. Copy one message, paste it into Claude, and it gets the kit for you.
+Six free kits for making videos with Claude, and one for running the page you post them on. Copy one message, paste it into Claude, and it gets the kit for you.
 
 ## How to start
 
@@ -81,6 +81,18 @@ Install the reel-maker skill from https://github.com/tunedtech/claude-video-skil
 ```
 
 [See the files](reel-maker) · [Download the ZIP](https://github.com/tunedtech/claude-video-skills/releases/download/kits/reel-maker.zip)
+
+## Page Starter
+
+<img src="images/page-starter.jpg" width="420" alt="Topics for a page about cars, each with a score out of 8 and who to send it to">
+
+Claude helps you run your page: what to post, how to open it, what to give away, and what to make next. It plans the videos and doesn't make them. Nothing to install, and a real first run for a page about cars is inside.
+
+```text
+Copy the page-starter folder from https://github.com/tunedtech/claude-video-skills into this folder. Read its SKILL.md, then ask me what my page is about.
+```
+
+[See the files](page-starter) · [Download the ZIP](https://github.com/tunedtech/claude-video-skills/releases/download/kits/page-starter.zip)
 
 ## Using them
 
